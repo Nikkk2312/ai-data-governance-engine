@@ -22,12 +22,15 @@ env/
 .DS_Store
 Thumbs.db
 
-# Data (keep samples, ignore real data)
+# Data (keep samples + dashboard, ignore real data)
 data/*.csv
 !data/sample_leads.csv
 data/*.xlsx
 data/*.json
 !data/sample_output.json
+
+# Keep dashboard as demo artifact
+!data/dashboard.html
 
 # Docker volumes
 pgdata/

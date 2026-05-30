@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI-Data Governance Engine - Pipeline Dashboard</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0f1117;
+            color: #e4e4e7;
+            padding: 24px;
+            line-height: 1.6;
+        }
+        .header {
+            text-align: center;
+            margin-bottom: 32px;
+            padding: 24px;
+            background: linear-gradient(135deg, #1a1b2e 0%, #16213e 100%);
+            border-radius: 12px;
+            border: 1px solid #2d2d3f;
+        }
+        .header h1 {
+            font-size: 1.8rem;
+            background: linear-gradient(90deg, #60a5fa, #a78bfa);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin-bottom: 8px;
+        }
+        .header p { color: #9ca3af; font-size: 0.9rem; }
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            gap: 16px;
+            margin-bottom: 24px;
+        }
+        .card {
+            background: #1a1b2e;
+            border: 1px solid #2d2d3f;
+            border-radius: 12px;
+            padding: 20px;
+        }
+        .card h3 {
+            font-size: 0.85rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: #9ca3af;
+            margin-bottom: 12px;
+        }
+        .metric {
+            font-size: 2.2rem;
+            font-weight: 700;
+            color: #fff;
+        }
+        .metric-sub { font-size: 0.85rem; color: #6b7280; margin-top: 4px; }
+        .metric-green { color: #34d399; }
+        .metric-yellow { color: #fbbf24; }
+        .metric-red { color: #f87171; }
+        .metric-blue { color: #60a5fa; }
+        .bar-container {
+            width: 100%;
+            height: 8px;
+            background: #2d2d3f;
+            border-radius: 4px;
+            margin: 8px 0;
+            overflow: hidden;
+        }
+        .bar {
+            height: 100%;
+            border-radius: 4px;
+            transition: width 0.5s ease;
+        }
+        .bar-green { background: linear-gradient(90deg, #34d399, #10b981); }
+        .bar-yellow { background: linear-gradient(90deg, #fbbf24, #f59e0b); }
+        .bar-red { background: linear-gradient(90deg, #f87171, #ef4444); }
+        .bar-blue { background: linear-gradient(90deg, #60a5fa, #3b82f6); }
+        .tier-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 8px 0;
+            border-bottom: 1px solid #2d2d3f;
+        }
+        .tier-row:last-child { border-bottom: none; }
+        .tier-label { font-size: 0.9rem; }
+        .tier-count { font-weight: 600; font-size: 1.1rem; }
+        .dimension-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 10px 0;
+        }
+        .dimension-label { font-size: 0.9rem; min-width: 120px; }
+        .dimension-bar-wrap {
+            flex: 1;
+            margin: 0 12px;
+            height: 6px;
+            background: #2d2d3f;
+            border-radius: 3px;
+            overflow: hidden;
+        }
+        .dimension-bar {
+            height: 100%;
+            background: linear-gradient(90deg, #60a5fa, #a78bfa);
+            border-radius: 3px;
+        }
+        .dimension-score { font-weight: 600; min-width: 50px; text-align: right; }
+        .table-wrap {
+            overflow-x: auto;
+            margin-top: 12px;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.85rem;
+        }
+        th {
+            text-align: left;
+            padding: 10px 12px;
+            background: #1e1f33;
+            color: #9ca3af;
+            font-weight: 500;
+            text-transform: uppercase;
+            font-size: 0.75rem;
+            letter-spacing: 0.05em;
+        }
+        td {
+            padding: 10px 12px;
+            border-bottom: 1px solid #2d2d3f;
+        }
+        tr:hover td { background: #1e1f33; }
+        .badge {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 0.75rem;
+            font-weight: 500;
+        }
+        .badge-green { background: #064e3b; color: #34d399; }
+        .badge-yellow { background: #78350f; color: #fbbf24; }
+        .badge-red { background: #7f1d1d; color: #f87171; }
+        .section {
+            margin-bottom: 24px;
+        }
+        .section-title {
+            font-size: 1.1rem;
+            font-weight: 600;
+            margin-bottom: 16px;
+            padding-bottom: 8px;
+            border-bottom: 1px solid #2d2d3f;
+        }
+        .audit-summary {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+            gap: 12px;
+        }
+        .audit-item {
+            text-align: center;
+            padding: 12px;
+            background: #16182a;
+            border-radius: 8px;
+        }
+        .audit-item .num { font-size: 1.5rem; font-weight: 700; color: #a78bfa; }
+        .audit-item .label { font-size: 0.75rem; color: #9ca3af; margin-top: 4px; }
+        .footer {
+            text-align: center;
+            padding: 24px;
+            color: #6b7280;
+            font-size: 0.8rem;
+            border-top: 1px solid #2d2d3f;
+            margin-top: 32px;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>AI-Ready Data Governance Engine</h1>
+        <p>Pipeline Report - Generated May 30, 2026 at 21:34</p>
+    </div>
+
+    <!-- KPI Cards -->
+    <div class="grid">
+        <div class="card">
+            <h3>Records Processed</h3>
+            <div class="metric">12</div>
+            <div class="metric-sub">Input records ingested</div>
+        </div>
+        <div class="card">
+            <h3>Duplicates Resolved</h3>
+            <div class="metric metric-green">1</div>
+            <div class="metric-sub">1 exact + 0 fuzzy clusters</div>
+        </div>
+        <div class="card">
+            <h3>Clean Records Output</h3>
+            <div class="metric metric-blue">11</div>
+            <div class="metric-sub">1 removed as duplicates</div>
+        </div>
+        <div class="card">
+            <h3>Composite AI-Readiness</h3>
+            <div class="metric metric-yellow">71.6%</div>
+            <div class="bar-container"><div class="bar bar-yellow" style="width: 71.6%"></div></div>
+        </div>
+    </div>
+
+    <!-- Tier Distribution & Dimensions -->
+    <div class="grid">
+        <div class="card">
+            <h3>Readiness Tier Distribution</h3>
+            <div class="tier-row">
+                <span class="tier-label">AI-Ready (80+)</span>
+                <span class="tier-count metric-green">2</span>
+            </div>
+            <div class="bar-container"><div class="bar bar-green" style="width: 18.2%"></div></div>
+            <div class="tier-row">
+                <span class="tier-label">Needs Work (50-79)</span>
+                <span class="tier-count metric-yellow">9</span>
+            </div>
+            <div class="bar-container"><div class="bar bar-yellow" style="width: 81.8%"></div></div>
+            <div class="tier-row">
+                <span class="tier-label">Not AI-Ready (&lt;50)</span>
+                <span class="tier-count metric-red">0</span>
+            </div>
+            <div class="bar-container"><div class="bar bar-red" style="width: 0.0%"></div></div>
+        </div>
+        <div class="card">
+            <h3>4-C Rubric Breakdown</h3>
+            <div class="dimension-row"><span class="dimension-label">Completeness</span><div class="dimension-bar-wrap"><div class="dimension-bar" style="width: 91.6%"></div></div><span class="dimension-score">92%</span></div>
+<div class="dimension-row"><span class="dimension-label">Consistency</span><div class="dimension-bar-wrap"><div class="dimension-bar" style="width: 78.2%"></div></div><span class="dimension-score">78%</span></div>
+<div class="dimension-row"><span class="dimension-label">Connectedness</span><div class="dimension-bar-wrap"><div class="dimension-bar" style="width: 50.0%"></div></div><span class="dimension-score">50%</span></div>
+<div class="dimension-row"><span class="dimension-label">Currentness</span><div class="dimension-bar-wrap"><div class="dimension-bar" style="width: 60.5%"></div></div><span class="dimension-score">60%</span></div>
+            <div class="dimension-row" style="border-top: 1px solid #2d2d3f; margin-top: 8px; padding-top: 12px;">
+                <span class="dimension-label"><strong>Composite</strong></span>
+                <div class="dimension-bar-wrap"><div class="dimension-bar" style="width: 71.6%; background: linear-gradient(90deg, #34d399, #10b981);"></div></div>
+                <span class="dimension-score"><strong>72%</strong></span>
+            </div>
+        </div>
+    </div>
+
+    <!-- Audit Log Summary -->
+    <div class="section">
+        <div class="section-title">Audit Trail Summary</div>
+        <div class="audit-summary">
+            <div class="audit-item">
+                <div class="num">39</div>
+                <div class="label">Total Mutations</div>
+            </div>
+            <div class="audit-item">
+                <div class="num">12</div>
+                <div class="label">Records Affected</div>
+            </div>
+            <div class="audit-item">
+                <div class="num">5</div>
+                <div class="label">Fields Modified</div>
+            </div>
+            <div class="audit-item">
+                <div class="num">19</div>
+                <div class="label">Normalizations</div>
+            </div>
+            <div class="audit-item">
+                <div class="num">20</div>
+                <div class="label">Validations</div>
+            </div>
+            <div class="audit-item">
+                <div class="num">0</div>
+                <div class="label">Enrichments</div>
+            </div>
+        </div>
+    </div>
+
+    <div class="section"><div class="section-title">Email Validation Results</div><div class="grid"><div class="card"><h3>unknown</h3><div class="metric metric-yellow">7</div></div><div class="card"><h3>invalid</h3><div class="metric metric-red">3</div></div><div class="card"><h3>role-based</h3><div class="metric metric-yellow">1</div></div></div></div>
+
+    <div class="section"><div class="section-title">Freshness & Decay Monitor</div><div class="grid"><div class="card"><h3>Stale Records (>90 days)</h3><div class="metric metric-red">8</div><div class="metric-sub">72.7% of dataset</div></div><div class="card"><h3>Average Record Age</h3><div class="metric">327.7</div><div class="metric-sub">days since last update</div></div><div class="card"><h3>90-Day Cliff Breached</h3><div class="metric metric-yellow">8</div><div class="metric-sub">records at risk</div></div></div></div>
+
+    <!-- Field Completeness -->
+    <div class="section">
+        <div class="section-title">Field Completeness (Before)</div>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr><th>Field</th><th>Fill Rate</th><th></th></tr>
+                </thead>
+                <tbody>
+                    <tr><td>first_name</td><td>92%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-green" style="width:91.7%"></div></div></td></tr>
+<tr><td>last_name</td><td>100%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-green" style="width:100.0%"></div></div></td></tr>
+<tr><td>email</td><td>92%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-green" style="width:91.7%"></div></div></td></tr>
+<tr><td>company</td><td>100%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-green" style="width:100.0%"></div></div></td></tr>
+<tr><td>website</td><td>92%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-green" style="width:91.7%"></div></div></td></tr>
+<tr><td>phone</td><td>50%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-red" style="width:50.0%"></div></div></td></tr>
+<tr><td>title</td><td>67%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-yellow" style="width:66.7%"></div></div></td></tr>
+<tr><td>industry</td><td>83%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-yellow" style="width:83.3%"></div></div></td></tr>
+<tr><td>city</td><td>83%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-yellow" style="width:83.3%"></div></div></td></tr>
+<tr><td>country</td><td>100%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-green" style="width:100.0%"></div></div></td></tr>
+<tr><td>last_modified</td><td>100%</td><td><div class="bar-container" style="min-width:150px"><div class="bar bar-green" style="width:100.0%"></div></div></td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Records Table -->
+    <div class="section">
+        <div class="section-title">Sample Records (Top 20)</div>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr><th>first_name</th><th>last_name</th><th>email</th><th>company</th><th>title</th><th>seniority</th><th>email_category</th><th>composite</th><th>tier</th></tr>
+                </thead>
+                <tbody>
+                    <tr><td>John</td><td>Smith</td><td>john.smith+newsletter@acmecorp.com</td><td>Acme Corp Inc.</td><td>VP of Sales</td><td>vp</td><td><span class="badge badge-yellow">unknown</span></td><td>0.73</td><td><span class="badge badge-yellow">Needs Work</span></td></tr>
+<tr><td>Jane</td><td>Doe</td><td>jane.doe@globex.io</td><td>Globex LLC</td><td>Director of Marketing</td><td>director</td><td><span class="badge badge-yellow">unknown</span></td><td>0.77</td><td><span class="badge badge-yellow">Needs Work</span></td></tr>
+<tr><td>Bob</td><td>Williams</td><td>bob@initech.com</td><td>Initech Corp.</td><td>engineer</td><td>mid</td><td><span class="badge badge-yellow">unknown</span></td><td>0.64</td><td><span class="badge badge-yellow">Needs Work</span></td></tr>
+<tr><td>Alice</td><td>Johnson</td><td>alice.j@techstart.co</td><td>TechStart</td><td><span style="color:#4b5563">-</span></td><td><span style="color:#4b5563">-</span></td><td><span class="badge badge-red">invalid</span></td><td>0.80</td><td><span class="badge badge-yellow">Needs Work</span></td></tr>
+<tr><td>Mike</td><td>Brown</td><td>mike.brown@globex.io</td><td>Globex</td><td>CEO</td><td>c-level</td><td><span class="badge badge-yellow">unknown</span></td><td>0.84</td><td><span class="badge badge-green">AI-Ready</span></td></tr>
+<tr><td>Sarah</td><td>Connor</td><td>sarah@bigcorp.com</td><td>BigCorp Limited</td><td>Head of Ops</td><td>director</td><td><span class="badge badge-yellow">unknown</span></td><td>0.69</td><td><span class="badge badge-yellow">Needs Work</span></td></tr>
+<tr><td>David</td><td>Lee</td><td><span style="color:#4b5563">-</span></td><td>DataFlow Inc</td><td>CTO</td><td>c-level</td><td><span class="badge badge-red">invalid</span></td><td>0.77</td><td><span class="badge badge-yellow">Needs Work</span></td></tr>
+<tr><td><span style="color:#4b5563">-</span></td><td>Martinez</td><td>info@randomstartup.io</td><td>Random Startup Co.</td><td><span style="color:#4b5563">-</span></td><td><span style="color:#4b5563">-</span></td><td><span class="badge badge-yellow">role-based</span></td><td>0.66</td><td><span class="badge badge-yellow">Needs Work</span></td></tr>
+<tr><td>Emily</td><td>Zhang</td><td>emily.zhang@techstart.co</td><td>Tech Start</td><td>VP Marketing</td><td>vp</td><td><span class="badge badge-red">invalid</span></td><td>0.80</td><td><span class="badge badge-green">AI-Ready</span></td></tr>
+<tr><td>Robert</td><td>Taylor</td><td>robert.t@enterprise.com</td><td>Enterprise Solutions GmbH</td><td><span style="color:#4b5563">-</span></td><td><span style="color:#4b5563">-</span></td><td><span class="badge badge-yellow">unknown</span></td><td>0.61</td><td><span class="badge badge-yellow">Needs Work</span></td></tr>
+<tr><td>Lisa</td><td>Anderson</td><td>lisa@deadmail.xyz</td><td>Ghost Corp</td><td><span style="color:#4b5563">-</span></td><td><span style="color:#4b5563">-</span></td><td><span class="badge badge-yellow">unknown</span></td><td>0.56</td><td><span class="badge badge-yellow">Needs Work</span></td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="footer">
+        <p>AI-Ready Data & Enrichment Governance Engine v0.1.0</p>
+        <p>Open-source GTM data quality pipeline</p>
+    </div>
+</body>
+</html>

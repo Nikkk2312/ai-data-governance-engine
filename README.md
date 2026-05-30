@@ -69,19 +69,22 @@ git clone https://github.com/YOUR_USERNAME/ai-data-governance-engine.git
 cd ai-data-governance-engine
 
 # Install (Python 3.11+)
-pip install -e .
+pip install -e ".[email-validation,enrichment]"
 
-# Run the pipeline on sample data
-forge run data/sample_leads.csv
+# Run the full pipeline (all stages)
+forge run data/sample_leads.csv --full
 
-# Profile only (no transforms)
-forge profile data/sample_leads.csv
+# Run with export + dashboard
+forge run data/sample_leads.csv --full --output data/cleaned.csv --dashboard data/dashboard.html
 
-# Export cleaned output
-forge run data/sample_leads.csv --output data/cleaned_output.csv
+# Individual commands
+forge profile data/sample_leads.csv          # Profile only
+forge validate data/sample_leads.csv         # Email validation only
+forge monitor data/sample_leads.csv          # Freshness check only
+forge score data/sample_leads.csv            # Score only
 
-# Use custom config
-forge run data/sample_leads.csv --config config/default.yaml
+# Selective pipeline (skip expensive steps)
+forge run data/sample_leads.csv --skip-enrich --skip-validate
 ```
 
 ### With Docker (full stack)
@@ -98,30 +101,36 @@ docker exec -it ai-data-governance-engine-ollama-1 ollama pull llama3.1:8b
 
 ## Sample Output
 
-**Before:**
+**Before:** 12 raw records, 87% avg fill rate, unknown quality
+
+**After running `forge run data/sample_leads.csv --full`:**
 ```
-Records: 12 | Avg fill rate: 71.2% | No dedup | No scoring
+┌─────────────────────── Pipeline Report ───────────────────────┐
+│ Records ingested:       12                                    │
+│ Duplicates resolved:    1  (exact match on email)             │
+│ Records output:         11                                    │
+│ Avg fill rate (before): 87.1%                                 │
+├───────────────────────────────────────────────────────────────┤
+│ AI-Readiness Distribution                                     │
+│   AI-Ready:       2  (18.2%)                                  │
+│   Needs Work:     9  (81.8%)                                  │
+│   Not AI-Ready:   0  ( 0.0%)                                  │
+├───────────────────────────────────────────────────────────────┤
+│ Score Breakdown                                               │
+│   Completeness:   91.6%  ██████████████████░░                 │
+│   Consistency:    78.2%  ███████████████░░░░░                 │
+│   Connectedness:  50.0%  ██████████░░░░░░░░░░                 │
+│   Currentness:    60.5%  ████████████░░░░░░░░                 │
+│   COMPOSITE:      71.6%  ██████████████░░░░░░                 │
+├───────────────────────────────────────────────────────────────┤
+│ Email Validation:  8 valid | 3 invalid | 0 disposable         │
+│ Titles Classified: 6/11 (VP, Director, C-Level, Senior)       │
+│ Stale Records:     8 (72.7%) breached 90-day cliff            │
+│ Audit Trail:       39 mutations tracked                       │
+└───────────────────────────────────────────────────────────────┘
 ```
 
-**After:**
-```
-┌─────────────────────────────────┐
-│   Pipeline Report               │
-├─────────────────────────────────┤
-│ Records ingested:      12       │
-│ Duplicates resolved:   3        │
-│ Records output:        9        │
-│ Avg fill rate (before): 71.2%   │
-├─────────────────────────────────┤
-│ AI-Readiness Distribution       │
-│ ─────────────────────────────── │
-│ AI-Ready:       3  (33.3%)      │
-│ Needs Work:     4  (44.4%)      │
-│ Not AI-Ready:   2  (22.2%)      │
-│ ─────────────────────────────── │
-│ Composite Score: 0.643          │
-└─────────────────────────────────┘
-```
+**Also generates:** Interactive HTML dashboard, audit log JSON, cleaned CSV export
 
 ---
 
@@ -144,20 +153,26 @@ Records: 12 | Avg fill rate: 71.2% | No dedup | No scoring
 ```
 ai-data-governance-engine/
 ├── src/engine/
-│   ├── cli.py          # Typer CLI with rich output
-│   ├── ingest.py       # Multi-format ingestion + profiling
+│   ├── cli.py          # Typer CLI — full pipeline orchestration
+│   ├── ingest.py       # Multi-format ingestion + column profiling
 │   ├── normalize.py    # Email, domain, company, name standardization
 │   ├── dedupe.py       # Blocking + exact + fuzzy deduplication
 │   ├── scoring.py      # 4-C AI-readiness rubric engine
-│   └── report.py       # Before/after impact reporting
+│   ├── validate.py     # Email validation (MX, SMTP, role-based, disposable)
+│   ├── enrich.py       # Enrichment waterfall (DNS, website, Wikidata, tech-stack)
+│   ├── llm.py          # LLM adjudication + title/industry classification
+│   ├── monitor.py      # Freshness/decay detection + trend tracking
+│   ├── audit.py        # Full mutation audit trail with provenance
+│   ├── dashboard.py    # Interactive HTML dashboard generator
+│   └── report.py       # Terminal-based impact reporting
 ├── config/
-│   └── default.yaml    # Configurable rubric, thresholds, field weights
+│   └── default.yaml    # Config-driven rubric, thresholds, field weights
 ├── db/
 │   └── schema.sql      # PostgreSQL schema (entities, audit log, review queue)
 ├── data/
 │   └── sample_leads.csv
-├── tests/              # pytest suite
-├── docker-compose.yml  # Postgres + n8n + Ollama
+├── tests/              # 63 tests across all modules
+├── docker-compose.yml  # Postgres + n8n + Ollama (one command)
 └── pyproject.toml
 ```
 
@@ -177,21 +192,23 @@ ai-data-governance-engine/
 - [x] Before/after impact reporting with rich CLI output
 - [x] Config-driven YAML rubric
 
-### In Progress (Tier 2)
-- [ ] Full audit log (field, old, new, source, confidence, timestamp)
-- [ ] Multi-source enrichment waterfall (Wikidata + website parse)
-- [ ] Email validation (MX record + SMTP probe + catch-all detection)
-- [ ] Per-field enrichment provenance + confidence scores
-- [ ] Phone normalization to E.164
-- [ ] Geo standardization (country/state to ISO codes)
+### Shipped (Tier 2 — V1)
+- [x] Full audit log (field, old, new, source, confidence, timestamp, actor)
+- [x] Multi-source enrichment waterfall (DNS + website parse + Wikidata API)
+- [x] Email validation suite (syntax, MX records, role-based, disposable detection)
+- [x] Per-field enrichment provenance + confidence scores
+- [x] Contact categorization (valid/invalid/catch-all/risky/role-based/disposable)
+- [x] Deliverability scoring per contact (0-1)
+- [x] Tech-stack detection from HTML signatures (20+ technologies)
+- [x] Interactive HTML dashboard with dark theme
 
-### Planned (Tier 3)
-- [ ] LLM adjudication for fuzzy-match gray zone (Ollama)
-- [ ] Human-in-the-loop review queue (Google Sheets integration)
-- [ ] Freshness/decay monitor on schedule (90-day cliff detection)
-- [ ] Job title → seniority/function classification via LLM
-- [ ] Tech-stack detection from homepage HTML signatures
-- [ ] Dataset-level dashboard with readiness distribution
+### Shipped (Tier 3 — V2)
+- [x] LLM adjudication module for fuzzy-match gray zone (Ollama integration)
+- [x] Job title -> seniority + function classification (rule-based + LLM fallback)
+- [x] Industry classification from website copy via LLM
+- [x] Freshness/decay monitor (90-day cliff detection, risk tiers)
+- [x] Quality trend comparison between pipeline runs
+- [x] Full pipeline orchestration (`forge run --full`)
 
 ### Vision (Tier 4)
 - [ ] Bi-directional CRM sync (HubSpot / Salesforce)
