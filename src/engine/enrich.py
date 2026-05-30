@@ -213,10 +213,12 @@ def enrich_record(row: pd.Series, idx: int, audit: AuditLog) -> dict:
     enriched_fields = {}
     domain = None
 
-    # Find domain
-    for col in row.index:
-        if "domain" in col.lower() and "canonical" in col.lower():
-            domain = row[col]
+    # Find domain (check various column naming patterns)
+    domain_cols = [c for c in row.index if "canonical" in c.lower() or "domain" in c.lower()]
+    for col in domain_cols:
+        val = row[col]
+        if pd.notna(val) and isinstance(val, str) and "." in val and " " not in val:
+            domain = val
             break
 
     if not domain or not isinstance(domain, str):

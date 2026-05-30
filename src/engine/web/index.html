@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Forge — AI-Data Governance Engine</title>
+    <style>
+        :root {
+            --bg-primary: #0a0b10;
+            --bg-secondary: #12131a;
+            --bg-card: #1a1b26;
+            --bg-hover: #1e2030;
+            --border: #2d2d3f;
+            --text-primary: #e4e4e7;
+            --text-secondary: #9ca3af;
+            --text-dim: #6b7280;
+            --accent-blue: #60a5fa;
+            --accent-purple: #a78bfa;
+            --accent-green: #34d399;
+            --accent-yellow: #fbbf24;
+            --accent-red: #f87171;
+            --gradient: linear-gradient(135deg, #60a5fa, #a78bfa);
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            min-height: 100vh;
+        }
+
+        /* Layout */
+        .app { display: flex; height: 100vh; }
+        .sidebar {
+            width: 280px;
+            background: var(--bg-secondary);
+            border-right: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            padding: 20px;
+        }
+        .main {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+        .header {
+            padding: 16px 24px;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .content {
+            flex: 1;
+            overflow-y: auto;
+            padding: 24px;
+        }
+
+        /* Sidebar */
+        .logo {
+            font-size: 1.3rem;
+            font-weight: 700;
+            background: var(--gradient);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin-bottom: 8px;
+        }
+        .logo-sub { font-size: 0.75rem; color: var(--text-dim); margin-bottom: 24px; }
+
+        .pipeline-steps { list-style: none; flex: 1; }
+        .pipeline-steps li {
+            padding: 10px 14px;
+            border-radius: 8px;
+            margin-bottom: 4px;
+            font-size: 0.85rem;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            cursor: pointer;
+            color: var(--text-secondary);
+            transition: all 0.2s;
+        }
+        .pipeline-steps li:hover { background: var(--bg-hover); color: var(--text-primary); }
+        .pipeline-steps li.active { background: var(--bg-card); color: var(--accent-blue); border: 1px solid var(--border); }
+        .pipeline-steps li.completed { color: var(--accent-green); }
+        .pipeline-steps li .step-num {
+            width: 22px; height: 22px;
+            border-radius: 50%;
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            display: flex; align-items: center; justify-content: center;
+            font-size: 0.7rem; font-weight: 600;
+        }
+        .pipeline-steps li.completed .step-num { background: #064e3b; border-color: var(--accent-green); }
+        .pipeline-steps li.active .step-num { background: #1e3a5f; border-color: var(--accent-blue); }
+
+        /* Cards */
+        .card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 20px;
+            margin-bottom: 16px;
+        }
+        .card h3 {
+            font-size: 0.8rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--text-secondary);
+            margin-bottom: 12px;
+        }
+
+        /* Grid */
+        .grid { display: grid; gap: 16px; margin-bottom: 24px; }
+        .grid-4 { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+        .grid-2 { grid-template-columns: repeat(auto-fit, minmax(350px, 1fr)); }
+
+        /* Metrics */
+        .metric { font-size: 2rem; font-weight: 700; }
+        .metric-sm { font-size: 1.2rem; }
+        .metric-label { font-size: 0.8rem; color: var(--text-dim); margin-top: 4px; }
+        .green { color: var(--accent-green); }
+        .yellow { color: var(--accent-yellow); }
+        .red { color: var(--accent-red); }
+        .blue { color: var(--accent-blue); }
+        .purple { color: var(--accent-purple); }
+
+        /* Upload zone */
+        .upload-zone {
+            border: 2px dashed var(--border);
+            border-radius: 16px;
+            padding: 60px;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.3s;
+            margin: 40px auto;
+            max-width: 600px;
+        }
+        .upload-zone:hover { border-color: var(--accent-blue); background: rgba(96,165,250,0.05); }
+        .upload-zone.dragover { border-color: var(--accent-blue); background: rgba(96,165,250,0.1); }
+        .upload-zone h2 { font-size: 1.3rem; margin-bottom: 8px; }
+        .upload-zone p { color: var(--text-dim); font-size: 0.9rem; }
+        .upload-zone input { display: none; }
+
+        /* Buttons */
+        .btn {
+            padding: 10px 20px;
+            border-radius: 8px;
+            border: none;
+            font-size: 0.85rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .btn-primary {
+            background: var(--gradient);
+            color: white;
+        }
+        .btn-primary:hover { opacity: 0.9; transform: translateY(-1px); }
+        .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+        .btn-secondary {
+            background: var(--bg-card);
+            color: var(--text-primary);
+            border: 1px solid var(--border);
+        }
+        .btn-secondary:hover { background: var(--bg-hover); }
+        .btn-run {
+            background: linear-gradient(135deg, #10b981, #059669);
+            color: white;
+            padding: 12px 24px;
+            font-size: 0.9rem;
+        }
+        .btn-run:hover { opacity: 0.9; }
+
+        /* Table */
+        .table-wrap { overflow-x: auto; border-radius: 8px; border: 1px solid var(--border); }
+        table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+        th {
+            text-align: left; padding: 10px 12px;
+            background: var(--bg-secondary);
+            color: var(--text-secondary);
+            font-weight: 500; font-size: 0.7rem;
+            text-transform: uppercase; letter-spacing: 0.05em;
+            position: sticky; top: 0;
+        }
+        td { padding: 8px 12px; border-bottom: 1px solid var(--border); }
+        tr:hover td { background: var(--bg-hover); }
+
+        /* Badges */
+        .badge {
+            display: inline-block; padding: 2px 8px;
+            border-radius: 4px; font-size: 0.7rem; font-weight: 500;
+        }
+        .badge-green { background: #064e3b; color: #34d399; }
+        .badge-yellow { background: #78350f; color: #fbbf24; }
+        .badge-red { background: #7f1d1d; color: #f87171; }
+        .badge-blue { background: #1e3a5f; color: #60a5fa; }
+
+        /* Progress bar */
+        .progress-bar {
+            width: 100%; height: 6px; background: var(--border);
+            border-radius: 3px; overflow: hidden; margin: 8px 0;
+        }
+        .progress-fill {
+            height: 100%; border-radius: 3px;
+            background: var(--gradient);
+            transition: width 0.5s ease;
+        }
+
+        /* Bar chart */
+        .bar-row { display: flex; align-items: center; margin-bottom: 8px; }
+        .bar-label { min-width: 110px; font-size: 0.8rem; color: var(--text-secondary); }
+        .bar-track { flex: 1; height: 8px; background: var(--border); border-radius: 4px; margin: 0 12px; overflow: hidden; }
+        .bar-fill { height: 100%; border-radius: 4px; transition: width 0.5s; }
+        .bar-fill-blue { background: linear-gradient(90deg, #60a5fa, #3b82f6); }
+        .bar-fill-green { background: linear-gradient(90deg, #34d399, #10b981); }
+        .bar-fill-yellow { background: linear-gradient(90deg, #fbbf24, #f59e0b); }
+        .bar-fill-red { background: linear-gradient(90deg, #f87171, #ef4444); }
+        .bar-value { min-width: 45px; text-align: right; font-size: 0.8rem; font-weight: 600; }
+
+        /* Stage header */
+        .stage-header {
+            display: flex; align-items: center; justify-content: space-between;
+            margin-bottom: 20px;
+        }
+        .stage-header h2 { font-size: 1.2rem; }
+        .stage-header .stage-desc { color: var(--text-dim); font-size: 0.85rem; margin-top: 4px; }
+
+        /* Loading */
+        .spinner {
+            width: 20px; height: 20px;
+            border: 2px solid var(--border);
+            border-top-color: var(--accent-blue);
+            border-radius: 50%;
+            animation: spin 0.8s linear infinite;
+            display: inline-block;
+            margin-right: 8px;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .loading { display: flex; align-items: center; color: var(--text-secondary); padding: 20px; }
+
+        /* Toast */
+        .toast {
+            position: fixed; bottom: 24px; right: 24px;
+            background: var(--bg-card); border: 1px solid var(--accent-green);
+            padding: 12px 20px; border-radius: 8px;
+            font-size: 0.85rem; color: var(--accent-green);
+            display: none; z-index: 100;
+            animation: fadeIn 0.3s;
+        }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+
+        /* Section divider */
+        .section-title {
+            font-size: 0.9rem; font-weight: 600;
+            margin: 24px 0 12px;
+            padding-bottom: 8px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        /* Empty state */
+        .empty-state {
+            text-align: center; padding: 80px 40px;
+            color: var(--text-dim);
+        }
+        .empty-state h2 { color: var(--text-secondary); margin-bottom: 8px; }
+    </style>
+</head>
+<body>
+    <div class="app">
+        <!-- Sidebar -->
+        <aside class="sidebar">
+            <div class="logo">Forge</div>
+            <div class="logo-sub">AI-Data Governance Engine</div>
+
+            <ul class="pipeline-steps" id="pipeline-steps">
+                <li data-step="upload" class="active">
+                    <span class="step-num">1</span> Upload Data
+                </li>
+                <li data-step="profile">
+                    <span class="step-num">2</span> Profile & Inspect
+                </li>
+                <li data-step="normalize">
+                    <span class="step-num">3</span> Normalize
+                </li>
+                <li data-step="deduplicate">
+                    <span class="step-num">4</span> Deduplicate
+                </li>
+                <li data-step="validate">
+                    <span class="step-num">5</span> Validate Emails
+                </li>
+                <li data-step="enrich">
+                    <span class="step-num">6</span> Enrich
+                </li>
+                <li data-step="classify">
+                    <span class="step-num">7</span> Classify Titles
+                </li>
+                <li data-step="score">
+                    <span class="step-num">8</span> AI-Readiness Score
+                </li>
+                <li data-step="monitor">
+                    <span class="step-num">9</span> Freshness Monitor
+                </li>
+            </ul>
+
+            <div style="padding-top:16px; border-top: 1px solid var(--border); margin-top:16px;">
+                <div style="font-size:0.75rem; color:var(--text-dim);">Session</div>
+                <div style="font-size:0.8rem; color:var(--text-secondary);" id="session-info">No data loaded</div>
+            </div>
+        </aside>
+
+        <!-- Main content -->
+        <main class="main">
+            <div class="header">
+                <div>
+                    <h1 style="font-size:1.1rem;" id="page-title">Upload Data</h1>
+                    <p style="font-size:0.8rem; color:var(--text-dim);" id="page-desc">Start by uploading a CSV, JSON, or Excel file</p>
+                </div>
+                <div id="header-actions"></div>
+            </div>
+
+            <div class="content" id="content">
+                <!-- Upload view (default) -->
+                <div id="view-upload">
+                    <div style="max-width:700px; margin:40px auto; text-align:center;">
+                        <div style="margin-bottom:32px;">
+                            <button class="btn btn-run" id="btn-sample" style="padding:16px 32px; font-size:1rem;">
+                                Load Sample Data (200 records)
+                            </button>
+                            <p style="color:var(--text-dim); font-size:0.8rem; margin-top:8px;">Pre-loaded messy GTM lead list with duplicates, bad emails, stale records</p>
+                        </div>
+                        <div style="color:var(--text-dim); font-size:0.8rem; margin:20px 0;">or</div>
+                        <div class="upload-zone" id="upload-zone">
+                            <h2>Drop your own data file here</h2>
+                            <p>Supports CSV, JSON, XLSX</p>
+                            <p style="margin-top:12px; color:var(--accent-blue);">click to browse</p>
+                            <input type="file" id="file-input" accept=".csv,.json,.xlsx">
+                        </div>
+                        <div style="text-align:center; color:var(--text-dim); font-size:0.8rem; margin-top:16px;">
+                            <p>Your data stays local. Nothing is sent to external servers.</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Dynamic views rendered by JS -->
+                <div id="view-profile" style="display:none;"></div>
+                <div id="view-normalize" style="display:none;"></div>
+                <div id="view-deduplicate" style="display:none;"></div>
+                <div id="view-validate" style="display:none;"></div>
+                <div id="view-enrich" style="display:none;"></div>
+                <div id="view-classify" style="display:none;"></div>
+                <div id="view-score" style="display:none;"></div>
+                <div id="view-monitor" style="display:none;"></div>
+            </div>
+        </main>
+    </div>
+
+    <div class="toast" id="toast"></div>
+
+    <script>
+    // State
+    let state = {
+        sessionId: null,
+        currentStep: 'upload',
+        stagesCompleted: [],
+        data: null,
+        profile: null,
+    };
+
+    // Elements
+    const steps = document.querySelectorAll('.pipeline-steps li');
+    const content = document.getElementById('content');
+    const toast = document.getElementById('toast');
+
+    // Navigation
+    steps.forEach(step => {
+        step.addEventListener('click', () => {
+            const stepName = step.dataset.step;
+            if (stepName === 'upload' || state.sessionId) {
+                showView(stepName);
+            }
+        });
+    });
+
+    function showView(stepName) {
+        state.currentStep = stepName;
+        document.querySelectorAll('[id^="view-"]').forEach(v => v.style.display = 'none');
+        const view = document.getElementById('view-' + stepName);
+        if (view) view.style.display = 'block';
+
+        steps.forEach(s => s.classList.remove('active'));
+        document.querySelector(`[data-step="${stepName}"]`).classList.add('active');
+
+        const titles = {
+            upload: ['Upload Data', 'Start by uploading a CSV, JSON, or Excel file'],
+            profile: ['Profile & Inspect', 'Column-level data quality analysis'],
+            normalize: ['Normalize', 'Standardize emails, domains, company names, and formatting'],
+            deduplicate: ['Deduplicate', 'Resolve duplicate records using blocking + fuzzy matching'],
+            validate: ['Validate Emails', 'Check syntax, MX records, role-based, and disposable detection'],
+            enrich: ['Enrich', 'Fill missing data from DNS, website parsing, and Wikidata'],
+            classify: ['Classify Titles', 'Map job titles to seniority levels and business functions'],
+            score: ['AI-Readiness Score', 'Score every record on the 4-C rubric (Complete, Consistent, Connected, Current)'],
+            monitor: ['Freshness Monitor', 'Detect stale records and decay risk (90-day cliff)'],
+        };
+        document.getElementById('page-title').textContent = titles[stepName]?.[0] || '';
+        document.getElementById('page-desc').textContent = titles[stepName]?.[1] || '';
+    }
+
+    // Sample data button
+    document.getElementById('btn-sample').addEventListener('click', async () => {
+        document.getElementById('btn-sample').disabled = true;
+        document.getElementById('btn-sample').textContent = 'Loading...';
+        const res = await fetch('/api/load-sample', { method: 'POST' });
+        const data = await res.json();
+        state.sessionId = data.session_id;
+        state.data = data.preview;
+        state.profile = data.profile;
+        document.getElementById('session-info').textContent = data.filename;
+        document.querySelector('[data-step="upload"]').classList.add('completed');
+        renderProfile(data);
+        showView('profile');
+        showToast('Sample data loaded - 200 records');
+    });
+
+    // Upload
+    const uploadZone = document.getElementById('upload-zone');
+    const fileInput = document.getElementById('file-input');
+
+    uploadZone.addEventListener('click', () => fileInput.click());
+    uploadZone.addEventListener('dragover', (e) => { e.preventDefault(); uploadZone.classList.add('dragover'); });
+    uploadZone.addEventListener('dragleave', () => uploadZone.classList.remove('dragover'));
+    uploadZone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        uploadZone.classList.remove('dragover');
+        if (e.dataTransfer.files.length) handleUpload(e.dataTransfer.files[0]);
+    });
+    fileInput.addEventListener('change', (e) => {
+        if (e.target.files.length) handleUpload(e.target.files[0]);
+    });
+
+    async function handleUpload(file) {
+        uploadZone.innerHTML = '<div class="loading"><span class="spinner"></span>Processing...</div>';
+        const form = new FormData();
+        form.append('file', file);
+
+        const res = await fetch('/api/upload', { method: 'POST', body: form });
+        const data = await res.json();
+
+        state.sessionId = data.session_id;
+        state.data = data.preview;
+        state.profile = data.profile;
+
+        document.getElementById('session-info').textContent = `${data.filename} (${data.records} records)`;
+        document.querySelector('[data-step="upload"]').classList.add('completed');
+
+        renderProfile(data);
+        showView('profile');
+        showToast('Data loaded successfully');
+    }
+
+    function renderProfile(data) {
+        const view = document.getElementById('view-profile');
+        const cols = data.profile.columns;
+
+        let fieldsHtml = '';
+        for (const [name, stats] of Object.entries(cols)) {
+            const pct = Math.round(stats.fill_rate * 100);
+            const barColor = pct >= 90 ? 'bar-fill-green' : (pct >= 60 ? 'bar-fill-yellow' : 'bar-fill-red');
+            fieldsHtml += `
+                <div class="bar-row">
+                    <span class="bar-label">${name}</span>
+                    <div class="bar-track"><div class="bar-fill ${barColor}" style="width:${pct}%"></div></div>
+                    <span class="bar-value">${pct}%</span>
+                </div>`;
+        }
+
+        view.innerHTML = `
+            <div class="grid grid-4">
+                <div class="card"><h3>Records</h3><div class="metric blue">${data.records}</div></div>
+                <div class="card"><h3>Fields</h3><div class="metric purple">${data.fields}</div></div>
+                <div class="card"><h3>Avg Fill Rate</h3><div class="metric green">${Math.round(Object.values(cols).reduce((s,c)=>s+c.fill_rate,0)/Object.keys(cols).length*100)}%</div></div>
+                <div class="card"><h3>Columns with Nulls</h3><div class="metric yellow">${Object.values(cols).filter(c=>c.null_count>0).length}</div></div>
+            </div>
+            <div class="card">
+                <h3>Field Completeness</h3>
+                ${fieldsHtml}
+            </div>
+            <div class="section-title">Data Preview</div>
+            ${renderTable(data.preview)}
+            <div style="margin-top:20px; text-align:center;">
+                <button class="btn btn-run" onclick="runStage('normalize')">Next: Normalize Data &rarr;</button>
+            </div>
+        `;
+        document.querySelector('[data-step="profile"]').classList.add('completed');
+    }
+
+    const stageEstimates = {
+        normalize: '~2s',
+        deduplicate: '~3s',
+        validate: '~25-30s (checking MX records for each domain)',
+        enrich: '~30-60s (fetching websites + Wikidata API)',
+        classify: '~2s',
+        score: '~2s',
+        monitor: '~1s',
+    };
+
+    async function runStage(stage) {
+        const view = document.getElementById('view-' + stage);
+        showView(stage);
+        const estimate = stageEstimates[stage] || '';
+        const estimateHtml = estimate ? `<div style="margin-top:8px;font-size:0.8rem;color:var(--text-dim);">Estimated time: ${estimate}</div>` : '';
+        view.innerHTML = `<div class="loading"><span class="spinner"></span>Running ${stage}...</div>${estimateHtml}<div id="timer" style="text-align:center;font-size:0.85rem;color:var(--accent-blue);margin-top:12px;">0.0s elapsed</div>`;
+
+        const startTime = Date.now();
+        const timerInterval = setInterval(() => {
+            const el = document.getElementById('timer');
+            if (el) el.textContent = ((Date.now() - startTime) / 1000).toFixed(1) + 's elapsed';
+        }, 100);
+
+        const res = await fetch(`/api/${state.sessionId}/${stage}`, { method: 'POST' });
+        clearInterval(timerInterval);
+        const data = await res.json();
+        const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+
+        state.stagesCompleted.push(stage);
+        document.querySelector(`[data-step="${stage}"]`).classList.add('completed');
+
+        renderStageResult(stage, data, elapsed);
+        showToast(stage.charAt(0).toUpperCase() + stage.slice(1) + ` complete (${elapsed}s)`);
+    }
+
+    function renderStageResult(stage, data, elapsed) {
+        const view = document.getElementById('view-' + stage);
+        const nextStages = ['normalize','deduplicate','validate','enrich','classify','score','monitor'];
+        const idx = nextStages.indexOf(stage);
+        const nextStage = nextStages[idx + 1];
+        const nextBtn = nextStage ? `<button class="btn btn-run" onclick="runStage('${nextStage}')">Next: ${nextStage.charAt(0).toUpperCase()+nextStage.slice(1)} &rarr;</button>` : '<span class="badge badge-green" style="font-size:0.9rem;padding:8px 16px;">Pipeline Complete!</span>';
+
+        let resultHtml = '';
+
+        if (stage === 'normalize') {
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card"><h3>New Columns Added</h3><div class="metric blue">${data.new_columns?.length || 0}</div></div>
+                    <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
+                </div>
+                <div class="card"><h3>New Columns</h3><p style="color:var(--accent-green);font-size:0.85rem;">${(data.new_columns||[]).join(', ') || 'None'}</p></div>
+            `;
+        } else if (stage === 'deduplicate') {
+            const s = data.stats || {};
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card"><h3>Records Before</h3><div class="metric">${s.records_before||0}</div></div>
+                    <div class="card"><h3>Exact Clusters</h3><div class="metric red">${s.exact_duplicate_clusters||0}</div></div>
+                    <div class="card"><h3>Fuzzy Pairs</h3><div class="metric yellow">${s.fuzzy_duplicate_pairs||0}</div></div>
+                    <div class="card"><h3>Records After</h3><div class="metric green">${s.records_after||0}</div></div>
+                </div>
+            `;
+        } else if (stage === 'validate') {
+            const vs = data.validation_summary || {};
+            resultHtml = '<div class="grid grid-4">';
+            for (const [cat, count] of Object.entries(vs)) {
+                const color = cat === 'valid' ? 'green' : (cat === 'invalid' ? 'red' : 'yellow');
+                resultHtml += `<div class="card"><h3>${cat}</h3><div class="metric ${color}">${count}</div></div>`;
+            }
+            resultHtml += '</div>';
+        } else if (stage === 'enrich') {
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card"><h3>Fields Enriched</h3><div class="metric green">${data.fields_enriched||0}</div></div>
+                    <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
+                </div>
+            `;
+        } else if (stage === 'classify') {
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card"><h3>Titles Classified</h3><div class="metric green">${data.titles_classified||0}</div></div>
+                    <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
+                </div>
+            `;
+        } else if (stage === 'score') {
+            const dims = data.dimensions || {};
+            const tiers = data.tier_distribution || {};
+            let barsHtml = '';
+            for (const [dim, score] of Object.entries(dims)) {
+                if (dim === 'composite') continue;
+                const pct = Math.round(score * 100);
+                barsHtml += `<div class="bar-row"><span class="bar-label">${dim}</span><div class="bar-track"><div class="bar-fill bar-fill-blue" style="width:${pct}%"></div></div><span class="bar-value">${pct}%</span></div>`;
+            }
+            const composite = Math.round((dims.composite||0)*100);
+            barsHtml += `<div class="bar-row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)"><span class="bar-label"><strong>Composite</strong></span><div class="bar-track"><div class="bar-fill bar-fill-green" style="width:${composite}%"></div></div><span class="bar-value"><strong>${composite}%</strong></span></div>`;
+
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card"><h3>AI-Ready</h3><div class="metric green">${tiers['AI-Ready']||0}</div></div>
+                    <div class="card"><h3>Needs Work</h3><div class="metric yellow">${tiers['Needs Work']||0}</div></div>
+                    <div class="card"><h3>Not AI-Ready</h3><div class="metric red">${tiers['Not AI-Ready']||0}</div></div>
+                    <div class="card"><h3>Composite Score</h3><div class="metric blue">${composite}%</div></div>
+                </div>
+                <div class="card"><h3>4-C Rubric Breakdown</h3>${barsHtml}</div>
+            `;
+        } else if (stage === 'monitor') {
+            const dr = data.decay_report || {};
+            const risk = dr.risk_distribution || {};
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card"><h3>Stale Records</h3><div class="metric red">${dr.stale_records||0}</div><div class="metric-label">${dr.stale_percentage||0}% of dataset</div></div>
+                    <div class="card"><h3>Avg Age (days)</h3><div class="metric yellow">${dr.average_age_days||'N/A'}</div></div>
+                    <div class="card"><h3>Critical Risk</h3><div class="metric red">${risk.critical||0}</div></div>
+                    <div class="card"><h3>Low Risk</h3><div class="metric green">${risk.low||0}</div></div>
+                </div>
+            `;
+        }
+
+        const elapsedBadge = elapsed ? `<span class="badge badge-blue" style="float:right;">Completed in ${elapsed}s</span>` : '';
+        view.innerHTML = `
+            ${elapsedBadge}
+            ${resultHtml}
+            <div class="section-title">Data Preview</div>
+            ${renderTable(data.preview || [])}
+            <div style="margin-top:20px; text-align:center;">
+                ${nextBtn}
+            </div>
+        `;
+    }
+
+    function renderTable(rows) {
+        if (!rows || !rows.length) return '<p style="color:var(--text-dim)">No data</p>';
+        const cols = Object.keys(rows[0]).filter(c =>
+            !c.includes('_normalized') && !c.includes('_canonical') && !c.includes('_clean') && c !== 'domain_live' && c !== 'http_status'
+        ).slice(0, 10);
+
+        let html = '<div class="table-wrap"><table><thead><tr>';
+        cols.forEach(c => html += `<th>${c}</th>`);
+        html += '</tr></thead><tbody>';
+
+        rows.slice(0, 15).forEach(row => {
+            html += '<tr>';
+            cols.forEach(c => {
+                let val = row[c];
+                if (val === null || val === undefined) val = '<span style="color:var(--text-dim)">-</span>';
+                else if (c === 'tier') {
+                    const cls = val === 'AI-Ready' ? 'badge-green' : (val === 'Needs Work' ? 'badge-yellow' : 'badge-red');
+                    val = `<span class="badge ${cls}">${val}</span>`;
+                } else if (c === 'email_category') {
+                    const cls = val === 'valid' ? 'badge-green' : (val === 'invalid' ? 'badge-red' : 'badge-yellow');
+                    val = `<span class="badge ${cls}">${val}</span>`;
+                } else if (c === 'composite' || c === 'deliverability_score') {
+                    val = parseFloat(val).toFixed(2);
+                } else if (c === 'decay_risk') {
+                    const cls = val === 'low' ? 'badge-green' : (val === 'critical' ? 'badge-red' : 'badge-yellow');
+                    val = `<span class="badge ${cls}">${val}</span>`;
+                } else {
+                    val = String(val).substring(0, 35);
+                }
+                html += `<td>${val}</td>`;
+            });
+            html += '</tr>';
+        });
+        html += '</tbody></table></div>';
+        return html;
+    }
+
+    function showToast(msg) {
+        toast.textContent = msg;
+        toast.style.display = 'block';
+        setTimeout(() => toast.style.display = 'none', 3000);
+    }
+    </script>
+</body>
+</html>

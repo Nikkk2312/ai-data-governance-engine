@@ -1,13 +1,201 @@
 first_name,last_name,email,company,website,phone,title,industry,city,country,last_modified
-JOHN,smith,john.smith+newsletter@acmecorp.com,Acme Corp Inc.,https://www.acmecorp.com/about?utm_source=google,+1-555-0101,VP of Sales,Technology,San Francisco,US,2025-11-15
-john,Smith,JOHN.SMITH@acmecorp.com,"Acme Corp, Inc.",www.acmecorp.com,,VP Sales,Tech,SF,USA,2025-09-20
-Jane,Doe,jane.doe@globex.io,Globex LLC,http://globex.io/home,555.0102,Director of Marketing,SaaS,New York,US,2026-01-10
-bob,WILLIAMS,bob@initech.com,Initech Corp.,initech.com,(555) 010-3,engineer,Software,Austin,US,2024-08-01
-alice,Johnson,alice.j@techstart.co,TechStart,techstart.co,,,Fintech,,US,2026-03-22
-Mike,Brown,mike.brown@globex.io,Globex,globex.io,555-0105,CEO,SaaS,New York,US,2026-02-28
-sarah,Connor,sarah@bigcorp.com,BigCorp Limited,bigcorp.com/products?ref=nav,,Head of Ops,Enterprise Software,London,UK,2025-06-15
-david,Lee,,DataFlow Inc,www.dataflow.ai,+44-20-7123-4567,CTO,AI/ML,London,UK,2026-04-01
-,Martinez,info@randomstartup.io,Random Startup Co.,randomstartup.io,,,,Berlin,DE,2025-12-01
-Emily,Zhang,emily.zhang@techstart.co,Tech Start,https://techstart.co,555-0110,VP Marketing,Fintech,Boston,US,2026-03-15
-ROBERT,taylor,robert.t@enterprise.com,Enterprise Solutions GmbH,enterprise.com,,,Enterprise,Chicago,US,2023-11-30
-lisa,ANDERSON,lisa@deadmail.xyz,Ghost Corp,,,,,,US,2024-01-15
+Joseph,Brown,joseph@mailinator.com,Clearbit,,+1-555-9935,Director of Sales,Data,Austin,US,2026-03-28
+Angela,Myers,angela@pipelinepro.io,PipelinePro LLC,http://pipelinepro.io/about,,CEO,Sales Tech,Austin,US,2025-11-17
+Michelle,Evans,michelle@proptechinno.com,PropTech Innovations LLC,,,CFO,Real Estate Tech,San Francisco,US,2026-01-14
+Lisa,Brooks,lbrooks@clearbit.com,Clearbit Inc.,clearbit.com,+1-555-4598,Sales Manager,Data,Denver,US,2025-12-18
+Jonathan,Martin,jonathan@pipelinepro.io,"PipelinePro, Inc.",www.pipelinepro.io?utm_source=google,+1-555-8019,,Sales Tech,Singapore,SG,2026-05-27
+David,Edwards,dedwards@velocitysw.com,Velocity Software LLC,velocitysw.com,+1-555-1188,Sales Manager,Enterprise Software,London,UK,2026-04-11
+Benjamin,Harris,bharris@cybershield.io,CyberShield,https://www.cybershield.io,+1-555-4258,Content Strategist,Cybersecurity,Berlin,DE,2026-05-10
+Steven,Davis,steven@signalfire.co,SignalFire Analytics Inc.,https://www.signalfire.co,,CFO,Analytics,New York,US,2025-04-08
+Carol,Stewart,carol@mailinator.com,NovaPay,https://www.novapay.io,,Sales Manager,Fintech,London,UK,2026-05-22
+Christine,Moore,cmoore@clearbit.com,Clearbit,clearbit.com,+1-555-7669,SDR,Data,Toronto,CA,2026-05-08
+Matthew,Lewis,mlewis@ecotrack.co,EcoTrack,ecotrack.co,+1-555-2235,Senior Software Engineer,CleanTech,Austin,US,2026-04-30
+Linda,White,lwhite@velocitysw.com,Velocity Software,www.velocitysw.com?utm_source=google,+1-555-5673,,Enterprise Software,Denver,US,2026-04-09
+Samantha,Hernandez,samantha@figma.com,Figma Inc.,figma.com,+1-555-5033,BDR,Design,New York,US,2026-05-23
+Kevin,Martinez,kevin.martinez@acmecorp.com,Acme Corp Inc.,acmecorp.com,+1-555-3170,SDR,Enterprise Software,New York,US,2026-05-10
+Sarah,Nguyen,sarah.nguyen@techstart.co,TechStart Ltd.,http://techstart.co/about,+1-555-6617,Customer Success Manager,,London,UK,2026-05-03
+Nicholas,Bennett,nicholas.bennett@stratify.co,Stratify,http://stratify.co/about,+1-555-3442,CEO,,New York,US,2026-05-01
+Jacob,Lee,jacob.lee@vercel.com,Vercel,http://vercel.com/about,,Content Strategist,Developer Tools,Austin,US,2026-05-21
+JONATHAN,Roberts,jonathan.roberts@growthengine.com,GrowthEngine LLC,growthengine.com,,Content Strategist,Marketing,,US,2026-04-22
+George,Rivera,grivera@brightpath.io,BrightPath,,,Product Manager,EdTech,New York,US,2026-02-20
+Kenneth,Cox,kenneth@growthengine.com,GrowthEngine,www.growthengine.com?utm_source=google,,Head of Growth,Marketing,Denver,US,2026-02-02
+Margaret,Ward,margaret.ward@medtechsol.com,MedTech Solutions,http://medtechsol.com/about,,Growth Lead,Healthcare,Singapore,SG,2025-07-08
+MATTHEW,Edwards,matthew@medtechsol.com,MedTech Solutions,https://www.medtechsol.com,+1-555-2746,VP of Sales,Healthcare,Berlin,DE,2026-04-30
+Kevin,Morgan,kmorgan@logiflow.io,"LogiFlow, Inc.",www.logiflow.io?utm_source=google,+1-555-3607,DevOps Engineer,Logistics,London,UK,2026-05-09
+Christine,Hernandez,christine.hernandez@dataflow.ai,DataFlow AI,www.dataflow.ai?utm_source=google,,Senior Account Executive,,Singapore,SG,2026-05-02
+Sharon,Brooks,sharon.brooks@clearbit.com,"Clearbit, Inc.",www.clearbit.com?utm_source=google,,Growth Lead,Data,Toronto,,2026-04-30
+Eric,Jackson,ejackson@figma.com,"Figma, Inc.",www.figma.com?utm_source=google,+1-555-6529,CTO,Design,Chicago,US,2025-10-15
+Jennifer,Brown,jennifer.brown@signalfire.co,SignalFire Analytics,https://www.signalfire.co,+1-555-2874,CEO,Analytics,Toronto,CA,2026-05-05
+Jason,Collins,jason@stratify.co,Stratify LLC,stratify.co,+1-555-5941,SDR,Consulting,Singapore,SG,2026-05-27
+Timothy,Peterson,timothy@stratify.co,Stratify,www.stratify.co?utm_source=google,,VP of Marketing,Consulting,Singapore,SG,2025-06-21
+Jason,Carter,jcarter@acmecorp.com,Acme Corp Ltd.,http://acmecorp.com/about,+1-555-6576,Head of Growth,Enterprise Software,Austin,US,2025-11-23
+Barbara,Nelson,barbara@signalfire.co,SignalFire Analytics,http://signalfire.co/about,+1-555-9698,Director of Sales,Analytics,Chicago,US,2025-02-09
+Donna,Myers,donna.myers@hubspot.com,HubSpot,,+1-555-5952,Director of Operations,,New York,US,2026-05-09
+Dorothy,Clark,dorothy.clark@globex.io,Globex International,globex.io,+1-555-2213,Content Strategist,SaaS,Los Angeles,US,2026-03-25
+Angela,Morgan,angela@growthengine.com,GrowthEngine,https://www.growthengine.com,+1-555-2625,Senior Software Engineer,Marketing,,US,2026-01-07
+Joshua,Peterson,joshua@initech.com,Initech Solutions,https://www.initech.com,+1-555-7965,Director of Marketing,Technology,Berlin,DE,2025-12-14
+Kenneth,Stewart,kenneth.stewart@pipelinepro.io,PipelinePro,pipelinepro.io,+1-555-6280,Marketing Manager,Sales Tech,Los Angeles,US,2026-03-17
+Nicholas,Green,ngreen@cloudnine.io,CloudNine Systems Ltd.,cloudnine.io,+1-555-7690,Senior Software Engineer,Cloud Infrastructure,Berlin,DE,2026-03-12
+Rebecca,Ward,rward@stripe.com,Stripe Inc.,www.stripe.com?utm_source=google,,Data Analyst,Payments,London,UK,2026-05-15
+Christopher,Hall,christopher.hall@ecotrack.co,EcoTrack Inc.,ecotrack.co,+1-555-2858,,CleanTech,Denver,US,2026-05-16
+Samantha,Jackson,sjackson@figma.com,"Figma, Inc.",http://figma.com/about,+1-555-1042,,Design,Denver,US,2026-03-30
+Matthew,Wright,matthew.wright@proptechinno.com,PropTech Innovations,https://www.proptechinno.com,+1-555-7246,Content Strategist,Real Estate Tech,Denver,US,2026-03-06
+Karen,Martinez,karen@medtechsol.com,MedTech Solutions,www.medtechsol.com?utm_source=google,+1-555-6383,Director of Marketing,Healthcare,Seattle,US,2026-01-29
+Richard,Wilson,richard.wilson@finservglobal.com,FinServ Global,www.finservglobal.com?utm_source=google,,Director of Operations,Financial Services,San Francisco,US,2026-05-24
+JOSHUA,Peterson,joshua@initech.com,Initech Solutions Inc.,https://www.apexdigital.com,+1-555-5712,Director of Marketing,Technology,Berlin,DE,2026-05-23
+Michelle,Williams,michelle@stripe.com,Stripe LLC,www.stripe.com?utm_source=google,+1-555-1803,Director of Marketing,Payments,San Francisco,US,2026-05-22
+SARAH,Wilson,swilson@notion.so,Notion Labs LLC,,+1-555-3153,CTO,Productivity,Chicago,US,2026-05-13
+Michelle,Carter,michelle.carter@salesforce.com,Salesforce,www.salesforce.com?utm_source=google,,,CRM,New York,US,2026-05-21
+Deborah,Anderson,deborah@novapay.io,NovaPay,www.novapay.io?utm_source=google,+1-555-2035,CEO,Fintech,Toronto,CA,2026-05-20
+samantha,Jackson,sjackson@figma.com,"Figma, LLC",http://proptechinno.com/about,+1-555-7686,VP of Sales,Design,Denver,US,2026-05-12
+michelle,Carter,michelle.carter@salesforce.com,Salesforce,https://www.novapay.io,,Marketing Coordinator,CRM,Toronto,CA,2026-03-06
+THOMAS,Johnson,tjohnson@quantumlabs.ai,Quantum Labs,www.quantumlabs.ai?utm_source=google,,Director of Sales,AI/ML,Toronto,CA,2026-03-28
+angela,Morgan,angela@growthengine.com,GrowthEngine LLC,www.apexdigital.com?utm_source=google,,CTO,Marketing,,US,2026-03-22
+Margaret,Rogers,mrogers@finservglobal.com,FinServ Global,http://finservglobal.com/about,+1-555-6120,Senior Software Engineer,Financial Services,Seattle,US,2026-02-16
+brian,taylor,brian@brightpath.io,BrightPath,brightpath.io,,Data Analyst,EdTech,Denver,US,2026-05-18
+joshua,Peterson,JOSHUA@INITECH.COM,Initech Solutions Inc.,www.acmecorp.com?utm_source=google,,RevOps Specialist,,,US,2026-04-09
+Michael,Hernandez,michael@pipelinepro.io,PipelinePro Inc.,pipelinepro.io,,Senior Software Engineer,Sales Tech,Los Angeles,US,2026-05-28
+Paul,Nelson,paul@nexuspartners.co,Nexus Partners,https://www.nexuspartners.co,,,Consulting,Los Angeles,US,2026-05-16
+Sharon,Nelson,sharon@techstart.co,TechStart Ltd.,,+1-555-6928,Head of Growth,Fintech,,US,2026-05-02
+Katherine,Ward,katherine@revopshub.com,RevOps Hub,https://www.revopshub.com,+1-555-3419,Head of Product,MarTech,Seattle,US,2026-03-11
+Amanda,Rivera,amanda@dataflow.ai,DataFlow AI Inc.,,,Marketing Manager,AI/ML,Los Angeles,US,2026-03-19
+Jennifer,Cooper,jcooper@vercel.com,"Vercel, Inc.",http://vercel.com/about,+1-555-2013,Marketing Coordinator,Developer Tools,Boston,US,2026-05-15
+Dorothy,Long,dorothy.long@globex.io,Globex International Ltd.,https://www.globex.io,+1-555-7333,Marketing Coordinator,SaaS,Seattle,US,2026-05-25
+THOMAS,Watson,twatson@initech.com,Initech Solutions,http://initech.com/about,,Senior Software Engineer,Technology,London,UK,2026-03-06
+Dorothy,Moore,dorothy@logiflow.io,LogiFlow Inc.,logiflow.io,+1-555-3712,VP of Marketing,Logistics,Austin,US,2026-05-05
+Matthew,Turner,mturner@novapay.io,NovaPay LLC,https://www.novapay.io,+1-555-7859,Sales Manager,Fintech,Los Angeles,US,2026-02-15
+Andrew,Cooper,andrew.cooper@notion.so,Notion Labs Ltd.,http://notion.so/about,,Demand Gen Manager,,Denver,US,2026-05-27
+Charles,Jackson,info@globex.io,Globex International,globex.io,+1-555-8685,Demand Gen Manager,SaaS,Los Angeles,US,2025-12-20
+kenneth,taylor,ktaylor@globex.io,Globex International,globex.io,+1-555-9189,Marketing Coordinator,SaaS,,CA,2026-04-07
+David,Watson,david.watson@ecotrack.co,EcoTrack,http://ecotrack.co/about,+1-555-7338,Product Manager,,London,UK,2026-05-05
+Daniel,Bailey,daniel.bailey@stratify.co,Stratify Ltd.,stratify.co,+1-555-1605,VP of Marketing,Consulting,Austin,US,2026-05-03
+Michael,Mitchell,mmitchell@pipelinepro.io,PipelinePro,https://www.pipelinepro.io,+1-555-7334,,Sales Tech,Seattle,US,2026-04-02
+William,Campbell,william@novapay.io,NovaPay,http://novapay.io/about,+1-555-6759,Sales Manager,Fintech,Toronto,CA,2026-05-27
+Charles,Morgan,charles@globex.io,Globex International LLC,www.globex.io?utm_source=google,+1-555-1530,,,Boston,US,2026-05-17
+Stephanie,Gray,sgray@techstart.co,TechStart,https://www.techstart.co,+1-555-9047,Director of Marketing,Fintech,Singapore,SG,2025-11-12
+Kenneth,Thompson,kenneth.thompson@stratify.co,"Stratify, Inc.",https://www.stratify.co,+1-555-2988,RevOps Specialist,,Berlin,DE,2025-01-01
+Nicole,Watson,nicole.watson@brightpath.io,BrightPath,,,Demand Gen Manager,,Toronto,CA,2025-02-26
+Lisa,Thompson,lisa@nexuspartners.co,Nexus Partners,http://nexuspartners.co/about,+1-555-5105,Director of Sales,Consulting,Seattle,US,2026-02-09
+Jennifer,Brown,jennifer@initech.com,"Initech Solutions, Inc.",initech.com,,,Technology,Berlin,DE,2026-03-09
+Sharon,Kelly,skelly@finservglobal.com,FinServ Global LLC,http://finservglobal.com/about,,BDR,,,US,2026-03-31
+Sharon,Scott,sharon@mailinator.com,Figma Ltd.,www.figma.com?utm_source=google,,Demand Gen Manager,,Seattle,US,2026-03-31
+Scott,Adams,sadams@ecotrack.co,EcoTrack Inc.,www.ecotrack.co?utm_source=google,,,CleanTech,New York,US,2025-12-26
+Jessica,Moore,jessica@techstart.co,"TechStart, Inc.",www.techstart.co?utm_source=google,+1-555-4261,Growth Lead,,Seattle,US,2025-01-04
+Ryan,Baker,ryan@proptechinno.com,PropTech Innovations,http://proptechinno.com/about,+1-555-8780,Demand Gen Manager,Real Estate Tech,London,UK,2026-01-26
+Michael,Patel,michael@mailinator.com,MedTech Solutions LLC,,+1-555-4968,Marketing Coordinator,Healthcare,Singapore,SG,2026-05-16
+Linda,Jackson,ljackson@cybershield.io,CyberShield Inc.,http://cybershield.io/about,,Head of Growth,Cybersecurity,Berlin,DE,2026-05-10
+Kenneth,Adams,kadams@stratify.co,Stratify,www.stratify.co?utm_source=google,+1-555-5480,RevOps Specialist,Consulting,Los Angeles,US,2026-01-23
+Nicole,Young,nicole@revopshub.com,RevOps Hub,https://www.revopshub.com,,Director of Marketing,MarTech,London,UK,2026-04-03
+Christopher,Morris,cmorris@apexdigital.com,Apex Digital,apexdigital.com,+1-555-5706,DevOps Engineer,,Los Angeles,US,2025-04-11
+RYAN,Kim,ryan.kim@cloudnine.io,CloudNine Systems,http://cloudnine.io/about,+1-555-2758,Content Strategist,,Chicago,US,2026-05-02
+Paul,Clark,paul@acmecorp.com,Acme Corp,www.acmecorp.com?utm_source=google,,Growth Lead,Enterprise Software,Chicago,US,2026-05-25
+Brian,Baker,brian@proptechinno.com,PropTech Innovations Inc.,www.proptechinno.com?utm_source=google,,CEO,Real Estate Tech,Chicago,US,2024-07-29
+Nicole,Lee,nlee@finservglobal.com,"FinServ Global, Inc.",https://www.finservglobal.com,+1-555-9806,BDR,,Seattle,US,2025-10-02
+Betty,Price,betty@ecotrack.co,"EcoTrack, Inc.",,+1-555-9008,,CleanTech,,US,2025-12-19
+James,Young,jyoung@proptechinno.com,PropTech Innovations,proptechinno.com,+1-555-1987,,Real Estate Tech,Denver,US,2024-12-15
+Jason,Parker,,Initech Solutions,www.initech.com?utm_source=google,,Data Analyst,Technology,London,UK,2026-03-31
+GEORGE,Lee,george.lee@pipelinepro.io,PipelinePro,pipelinepro.io,+1-555-1256,DevOps Engineer,Sales Tech,Singapore,SG,2026-03-13
+Sarah,Cox,scox@growthengine.com,GrowthEngine,https://www.growthengine.com,+1-555-6253,Customer Success Manager,Marketing,Toronto,CA,2026-03-17
+Katherine,Rivera,krivera@stratify.co,Stratify Ltd.,http://stratify.co/about,+1-555-4948,VP of Sales,Consulting,Chicago,US,2026-05-16
+Angela,Turner,angela.turner@initech.com,Initech Solutions,https://www.initech.com,+1-555-1647,Demand Gen Manager,,Boston,US,2025-06-08
+Jessica,Kelly,jessica.kelly@vercel.com,"Vercel, Inc.",http://vercel.com/about,,BDR,Developer Tools,Singapore,SG,2026-04-23
+Jacob,Garcia,jacob.garcia@proptechinno.com,PropTech Innovations LLC,https://www.proptechinno.com,+1-555-7841,Customer Success Manager,Real Estate Tech,Austin,US,2025-03-05
+Melissa,White,melissa@dataflow.ai,DataFlow AI Ltd.,,+1-555-9584,Marketing Manager,,Austin,US,2026-05-25
+GEORGE,Lee,GEORGE.LEE@PIPELINEPRO.IO,PipelinePro,http://novapay.io/about,,CEO,Sales Tech,,UK,2026-05-10
+Jonathan,Hughes,jonathan@signalfire.co,SignalFire Analytics,signalfire.co,,Director of Sales,Analytics,Chicago,US,2026-02-18
+Richard,Watson,richard@vercel.com,Vercel LLC,http://vercel.com/about,+1-555-1762,,Developer Tools,Boston,US,2025-12-15
+Christopher,Hughes,christopher@signalfire.co,SignalFire Analytics LLC,https://www.signalfire.co,,Content Strategist,Analytics,Denver,US,2026-01-04
+Ryan,Campbell,rcampbell@acmecorp.com,Acme Corp,www.acmecorp.com?utm_source=google,+1-555-7150,Growth Lead,,Los Angeles,US,2026-01-11
+Barbara,Smith,barbara.smith@growthengine.com,GrowthEngine LLC,www.growthengine.com?utm_source=google,,Solutions Architect,Marketing,Chicago,US,2026-04-05
+Ashley,Price,ashley.price@cybershield.io,CyberShield Inc.,https://www.cybershield.io,,Senior Account Executive,,Austin,US,2026-03-14
+Ryan,Mitchell,rmitchell@stripe.com,"Stripe, Inc.",https://www.stripe.com,+1-555-3230,Growth Lead,Payments,Seattle,US,2026-05-11
+Betty,Myers,betty.myers@ecotrack.co,"EcoTrack, Inc.",http://ecotrack.co/about,+1-555-4434,Solutions Architect,,London,UK,2026-05-25
+Angela,Long,angela@medtechsol.com,MedTech Solutions,medtechsol.com,,Account Executive,Healthcare,London,UK,2026-05-11
+Mary,Wilson,mary@pipelinepro.io,PipelinePro,www.pipelinepro.io?utm_source=google,+1-555-8303,Customer Success Manager,,London,UK,2025-04-12
+George,Hall,ghall@nexuspartners.co,Nexus Partners LLC,www.nexuspartners.co?utm_source=google,,VP of Engineering,Consulting,London,UK,2026-05-09
+GEORGE,Hall,george@mailinator.com,Nexus Partners,www.ecotrack.co?utm_source=google,,Sales Manager,,Boston,US,2025-11-24
+Nancy,Evans,nancy@nexuspartners.co,Nexus Partners Inc.,www.nexuspartners.co?utm_source=google,+1-555-6134,CMO,Consulting,Chicago,US,2025-12-15
+Deborah,Martin,deborah@cybershield.io,"CyberShield, Inc.",https://www.cybershield.io,,BDR,,Austin,US,2026-05-10
+Benjamin,Kim,bkim@brightpath.io,BrightPath,,,Senior Software Engineer,EdTech,Singapore,SG,2025-12-18
+Andrew,Wood,andrew@stripe.com,Stripe,https://www.stripe.com,,Account Executive,Payments,San Francisco,US,2026-02-13
+Eric,White,eric.white@logiflow.io,LogiFlow,https://www.logiflow.io,+1-555-9720,,Logistics,Boston,US,2025-04-14
+Thomas,Scott,thomas@dataflow.ai,DataFlow AI Ltd.,www.dataflow.ai?utm_source=google,,Demand Gen Manager,AI/ML,Boston,US,2024-11-20
+James,Lopez,james@clearbit.com,Clearbit Inc.,https://www.clearbit.com,,Marketing Coordinator,Data,Berlin,DE,2026-03-25
+Michael,Garcia,michael.garcia@techstart.co,TechStart,www.techstart.co?utm_source=google,+1-555-8230,Demand Gen Manager,Fintech,Los Angeles,US,2026-01-24
+Lisa,Miller,lisa.miller@velocitysw.com,"Velocity Software, Inc.",,,Customer Success Manager,Enterprise Software,Singapore,SG,2025-12-01
+Elizabeth,King,elizabeth.king@velocitysw.com,Velocity Software,https://www.velocitysw.com,+1-555-3246,,,New York,US,2026-04-07
+Margaret,Lopez,margaret@notion.so,Notion Labs Inc.,https://www.notion.so,+1-555-8035,,Productivity,New York,US,2026-02-25
+Matthew,Collins,mcollins@growthengine.com,GrowthEngine,growthengine.com,,Growth Lead,Marketing,Boston,US,2026-03-05
+ELIZABETH,Williams,elizabeth.williams@proptechinno.com,PropTech Innovations,http://proptechinno.com/about,,,,,US,2026-05-09
+BETTY,Myers,betty.myers@ecotrack.co,"EcoTrack,",https://www.nexuspartners.co,,Marketing Coordinator,,Berlin,DE,2025-11-30
+Emily,White,emily@quantumlabs.ai,Quantum Labs,www.quantumlabs.ai?utm_source=google,+1-555-1480,,AI/ML,Chicago,US,2026-05-14
+SUSAN,Price,susan@novapay.io,NovaPay,www.novapay.io?utm_source=google,+1-555-1201,Director of Sales,Fintech,Singapore,SG,2025-11-29
+Kevin,Hill,kevin.hill@stripe.com,Stripe Inc.,stripe.com,+1-555-3938,,Payments,Seattle,US,2026-05-19
+emily,White,,Quantum Labs Ltd.,www.quantumlabs.ai?utm_source=google,+1-555-5016,Marketing Manager,AI/ML,Boston,US,2026-05-02
+Linda,Martin,linda@stratify.co,Stratify,stratify.co,+1-555-8511,CTO,Consulting,Boston,US,2026-05-16
+Amanda,Rivera,amanda.rivera@finservglobal.com,FinServ Global,www.finservglobal.com?utm_source=google,+1-555-3546,CFO,,Boston,US,2025-06-28
+Jennifer,Young,jennifer@stripe.com,"Stripe, Inc.",,+1-555-9412,VP of Sales,,New York,US,2026-05-12
+andrew,Wood,ANDREW@STRIPE.COM,Stripe LLC,dataflow.ai,+1-555-5240,Senior Account Executive,Payments,Seattle,US,2026-05-26
+Patricia,Parker,patricia.parker@novapay.io,"NovaPay, Inc.",,+1-555-3435,Head of Product,,Boston,US,2026-05-28
+Christine,Williams,christine@velocitysw.com,Velocity Software Inc.,http://velocitysw.com/about,,Head of Product,Enterprise Software,Los Angeles,US,2026-05-28
+Ashley,Wright,ashley.wright@pipelinepro.io,PipelinePro,https://www.pipelinepro.io,+1-555-7363,Growth Lead,,Singapore,SG,2026-03-16
+Helen,Wood,helen.wood@growthengine.com,GrowthEngine,growthengine.com,,CTO,,New York,US,2026-04-30
+Joseph,Watson,joseph@figma.com,"Figma, Inc.",http://figma.com/about,+1-555-2655,CFO,Design,Seattle,US,2024-11-13
+Mark,Myers,mark@stripe.com,Stripe,,,Director of Operations,Payments,Singapore,SG,2026-01-19
+Helen,Martin,hmartin@nexuspartners.co,Nexus Partners Inc.,http://nexuspartners.co/about,+1-555-2453,Director of Sales,Consulting,Seattle,US,2026-05-04
+Jacob,Kim,jacob@mailinator.com,Notion Labs Inc.,notion.so,+1-555-4695,Account Executive,,,US,2025-08-15
+BARBARA,Carter,barbara@logiflow.io,LogiFlow Inc.,www.logiflow.io?utm_source=google,+1-555-3703,DevOps Engineer,Logistics,Los Angeles,US,2026-05-08
+Michael,Evans,michael@acmecorp.com,Acme Corp Inc.,,,Director of Operations,Enterprise Software,Berlin,DE,2025-03-05
+Deborah,Parker,dparker@quantumlabs.ai,Quantum Labs Ltd.,quantumlabs.ai,,CTO,AI/ML,Chicago,US,2026-05-05
+Scott,Price,sprice@notion.so,Notion Labs,https://www.notion.so,+1-555-9226,Director of Operations,Productivity,New York,US,2026-04-17
+Charles,Long,info@pipelinepro.io,PipelinePro Ltd.,www.pipelinepro.io?utm_source=google,+1-555-6343,Customer Success Manager,Sales Tech,New York,US,2026-04-03
+Susan,Hughes,susan@hubspot.com,HubSpot Ltd.,www.hubspot.com?utm_source=google,+1-555-5327,,MarTech,Chicago,US,2026-05-28
+John,Carter,jcarter@stripe.com,Stripe,www.stripe.com?utm_source=google,+1-555-4734,Director of Operations,Payments,Chicago,US,2026-02-01
+Linda,Ward,linda@salesforce.com,Salesforce,salesforce.com,+1-555-9589,Director of Operations,CRM,Singapore,SG,2026-05-15
+Jessica,Brown,jessica.brown@signalfire.co,SignalFire Analytics,http://signalfire.co/about,+1-555-6730,BDR,Analytics,Los Angeles,US,2026-05-02
+Jacob,Ward,jacob.ward@acmecorp.com,Acme Corp Inc.,acmecorp.com,,Solutions Architect,Enterprise Software,Berlin,DE,2026-05-16
+Ryan,Patel,rpatel@techstart.co,TechStart Inc.,techstart.co,+1-555-5631,,Fintech,Berlin,DE,2024-07-11
+LINDA,Long,linda@velocitysw.com,Velocity Software,www.velocitysw.com?utm_source=google,+1-555-5843,Data Analyst,Enterprise Software,Austin,US,2025-11-29
+Melissa,Cox,melissa@growthengine.com,GrowthEngine LLC,http://growthengine.com/about,,Demand Gen Manager,Marketing,Berlin,DE,2026-05-09
+deborah,nguyen,dnguyen@proptechinno.com,PropTech Innovations,https://www.proptechinno.com,+1-555-2166,Content Strategist,Real Estate Tech,New York,US,2025-09-01
+Jonathan,Martin,jmartin@nexuspartners.co,Nexus Partners,nexuspartners.co,+1-555-6134,VP of Marketing,Consulting,New York,US,2026-05-14
+HELEN,Wood,helen.wood@growthengine.com,GrowthEngine Ltd.,https://www.acmecorp.com,,,,Boston,US,2026-05-13
+Alexander,Long,alexander.long@cybershield.io,CyberShield,https://www.cybershield.io,+1-555-6885,DevOps Engineer,,Berlin,DE,2026-03-14
+Jason,Torres,jason.torres@hubspot.com,HubSpot,,+1-555-1323,CTO,MarTech,Toronto,CA,2026-05-23
+Sarah,Murphy,sarah@stripe.com,Stripe LLC,https://www.stripe.com,,Product Manager,Payments,Singapore,SG,2026-05-07
+Brian,Wright,brian.wright@acmecorp.com,Acme Corp Inc.,acmecorp.com,+1-555-3443,,Enterprise Software,New York,US,2026-02-22
+Kevin,Cook,kevin.cook@clearbit.com,Clearbit LLC,www.clearbit.com?utm_source=google,+1-555-3793,,Data,San Francisco,US,2025-04-20
+Sharon,White,sharon.white@techstart.co,TechStart LLC,www.techstart.co?utm_source=google,+1-555-2699,,Fintech,Singapore,SG,2025-12-03
+Joseph,Morris,joseph@finservglobal.com,FinServ Global,https://www.finservglobal.com,+1-555-9598,,Financial Services,Chicago,US,2026-03-18
+Michael,Johnson,mjohnson@apexdigital.com,Apex Digital Ltd.,https://www.apexdigital.com,,Product Manager,Agency,Los Angeles,US,2026-03-08
+Angela,Rivera,angela.rivera@techstart.co,TechStart,,+1-555-9996,Customer Success Manager,Fintech,Berlin,DE,2026-05-09
+ALEXANDER,Long,ALEXANDER.LONG@CYBERSHIELD.IO,CyberShield,https://www.hubspot.com,+1-555-2596,Marketing Manager,,Singapore,SG,2025-12-27
+angela,Rivera,ANGELA.RIVERA@TECHSTART.CO,"TechStart, Inc.",www.techstart.co?utm_source=google,,Senior Account Executive,Fintech,Boston,US,2026-03-27
+Daniel,Patel,dpatel@cloudnine.io,CloudNine Systems Ltd.,www.cloudnine.io?utm_source=google,+1-555-6273,VP of Sales,Cloud Infrastructure,New York,US,2026-05-19
+Kenneth,Bennett,kenneth@figma.com,Figma,http://figma.com/about,,Customer Success Manager,,London,UK,2026-05-13
+Sharon,Brooks,sharon@growthengine.com,GrowthEngine,https://www.growthengine.com,+1-555-1869,Senior Software Engineer,Marketing,,US,2026-05-03
+Susan,Gray,sgray@figma.com,Figma LLC,figma.com,+1-555-5712,Marketing Coordinator,Design,London,UK,2026-05-12
+Mark,Turner,mark.turner@hubspot.com,HubSpot Ltd.,hubspot.com,+1-555-5819,Customer Success Manager,MarTech,,CA,2026-05-21
+JOSEPH,Morris,JOSEPH@FINSERVGLOBAL.COM,FinServ Global Ltd.,http://dataflow.ai/about,+1-555-9037,BDR,Financial Services,San Francisco,US,2026-05-27
+Katherine,Reed,katherine.reed@ecotrack.co,EcoTrack Inc.,http://ecotrack.co/about,+1-555-4994,Marketing Coordinator,CleanTech,San Francisco,US,2025-12-24
+Michelle,Lewis,michelle@nexuspartners.co,Nexus Partners Ltd.,https://www.nexuspartners.co,+1-555-4453,CMO,,Austin,,2026-02-19
+Elizabeth,Miller,info@cloudnine.io,CloudNine Systems,www.cloudnine.io?utm_source=google,+1-555-7678,Account Executive,Cloud Infrastructure,New York,US,2026-04-29
+Elizabeth,Phillips,ephillips@vercel.com,Vercel,www.vercel.com?utm_source=google,,Director of Operations,Developer Tools,Berlin,DE,2025-11-19
+DEBORAH,Johnson,deborah.johnson@ecotrack.co,EcoTrack Ltd.,ecotrack.co,+1-555-9800,VP of Sales,,New York,US,2026-05-01
+Joseph,Clark,joseph@novapay.io,NovaPay,http://novapay.io/about,+1-555-5762,Content Strategist,,San Francisco,US,2026-05-08
+Brian,Hall,bhall@stratify.co,Stratify LLC,,+1-555-3762,SDR,Consulting,Toronto,CA,2025-05-25
+Susan,Harris,susan.harris@apexdigital.com,Apex Digital Ltd.,apexdigital.com,,Demand Gen Manager,Agency,Chicago,US,2026-05-05
+Karen,Evans,karen@velocitysw.com,Velocity Software,velocitysw.com,,Solutions Architect,Enterprise Software,Toronto,CA,2026-05-05
+charles,kelly,charles.kelly@quantumlabs.ai,Quantum Labs LLC,http://quantumlabs.ai/about,+1-555-1701,,AI/ML,Los Angeles,US,2025-12-24
+Daniel,Parker,daniel.parker@apexdigital.com,Apex Digital,http://apexdigital.com/about,+1-555-4651,SDR,,Berlin,DE,2026-05-13
+Nancy,Thompson,nancy@quantumlabs.ai,Quantum Labs,www.quantumlabs.ai?utm_source=google,+1-555-2856,Demand Gen Manager,AI/ML,,US,2026-05-28
+Linda,White,linda@pipelinepro.io,PipelinePro Ltd.,https://www.pipelinepro.io,+1-555-5644,Product Manager,,Denver,US,2025-11-19
+Dorothy,Peterson,dpeterson@logiflow.io,LogiFlow,www.logiflow.io?utm_source=google,,Director of Sales,,Denver,US,2025-12-22
+Christine,Smith,csmith@notion.so,Notion Labs,www.notion.so?utm_source=google,+1-555-1711,Data Analyst,Productivity,,DE,2026-01-27
+Christine,Morris,christine.morris@pipelinepro.io,PipelinePro,,,RevOps Specialist,Sales Tech,Singapore,SG,2026-05-16
+Ryan,Walker,ryan.walker@brightpath.io,BrightPath,http://brightpath.io/about,+1-555-5157,Account Executive,,Los Angeles,US,2026-01-02
+Dorothy,Bennett,dorothy.bennett@logiflow.io,LogiFlow,www.logiflow.io?utm_source=google,+1-555-2492,RevOps Specialist,Logistics,San Francisco,US,2025-04-28
+Linda,Harris,linda@apexdigital.com,Apex Digital,,+1-555-4190,CEO,,Boston,US,2025-11-10
+ryan,stewart,ryan@proptechinno.com,"PropTech Innovations, Inc.",http://proptechinno.com/about,,CEO,Real Estate Tech,Singapore,SG,2026-04-30
+Michelle,Carter,michelle@techstart.co,TechStart,https://www.techstart.co,+1-555-7178,Director of Marketing,Fintech,London,UK,2026-05-14
+brian,Hall,bhall@stratify.co,Stratify,http://quantumlabs.ai/about,,CEO,Consulting,Singapore,SG,2026-02-03
