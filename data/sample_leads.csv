@@ -1,0 +1,13 @@
+first_name,last_name,email,company,website,phone,title,industry,city,country,last_modified
+JOHN,smith,john.smith+newsletter@acmecorp.com,Acme Corp Inc.,https://www.acmecorp.com/about?utm_source=google,+1-555-0101,VP of Sales,Technology,San Francisco,US,2025-11-15
+john,Smith,JOHN.SMITH@acmecorp.com,"Acme Corp, Inc.",www.acmecorp.com,,VP Sales,Tech,SF,USA,2025-09-20
+Jane,Doe,jane.doe@globex.io,Globex LLC,http://globex.io/home,555.0102,Director of Marketing,SaaS,New York,US,2026-01-10
+bob,WILLIAMS,bob@initech.com,Initech Corp.,initech.com,(555) 010-3,engineer,Software,Austin,US,2024-08-01
+alice,Johnson,alice.j@techstart.co,TechStart,techstart.co,,,Fintech,,US,2026-03-22
+Mike,Brown,mike.brown@globex.io,Globex,globex.io,555-0105,CEO,SaaS,New York,US,2026-02-28
+sarah,Connor,sarah@bigcorp.com,BigCorp Limited,bigcorp.com/products?ref=nav,,Head of Ops,Enterprise Software,London,UK,2025-06-15
+david,Lee,,DataFlow Inc,www.dataflow.ai,+44-20-7123-4567,CTO,AI/ML,London,UK,2026-04-01
+,Martinez,info@randomstartup.io,Random Startup Co.,randomstartup.io,,,,Berlin,DE,2025-12-01
+Emily,Zhang,emily.zhang@techstart.co,Tech Start,https://techstart.co,555-0110,VP Marketing,Fintech,Boston,US,2026-03-15
+ROBERT,taylor,robert.t@enterprise.com,Enterprise Solutions GmbH,enterprise.com,,,Enterprise,Chicago,US,2023-11-30
+lisa,ANDERSON,lisa@deadmail.xyz,Ghost Corp,,,,,,US,2024-01-15

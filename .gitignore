@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Data (keep samples, ignore real data)
+data/*.csv
+!data/sample_leads.csv
+data/*.xlsx
+data/*.json
+!data/sample_output.json
+
+# Docker volumes
+pgdata/
+n8n_data/
+ollama_data/

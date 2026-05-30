@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-data-governance-engine"
+version = "0.1.0"
+description = "AI-Ready Data & Enrichment Governance Engine — open-source, AI-native data quality pipeline for RevOps"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "Niket" }]
+keywords = ["data-quality", "revops", "enrichment", "deduplication", "governance", "AI-ready"]
+
+dependencies = [
+    "pandas>=2.1",
+    "rapidfuzz>=3.5",
+    "pyyaml>=6.0",
+    "typer[all]>=0.9",
+    "rich>=13.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4", "ruff>=0.1"]
+email-validation = ["dnspython>=2.4"]
+enrichment = ["httpx>=0.25", "beautifulsoup4>=4.12"]
+
+[project.scripts]
+forge = "engine.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/engine"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

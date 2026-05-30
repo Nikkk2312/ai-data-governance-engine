@@ -1,0 +1,67 @@
+# AI-Data Governance Engine — Default Configuration
+# Override per-project by passing --config path/to/custom.yaml
+
+ingestion:
+  supported_formats: [csv, json, xlsx]
+  encoding: utf-8
+  sample_size: null  # null = full dataset; set integer for preview mode
+
+normalization:
+  email:
+    lowercase: true
+    strip_whitespace: true
+    remove_plus_tags: true
+  domain:
+    strip_protocol: true
+    strip_www: true
+    strip_path: true
+    strip_utm: true
+  company_name:
+    remove_suffixes: ["inc", "inc.", "llc", "ltd", "ltd.", "corp", "corp.", "co", "co.", "plc", "gmbh", "ag", "sa", "pty", "limited"]
+    lowercase_for_matching: true
+  names:
+    proper_case: true
+    fix_all_caps: true
+
+deduplication:
+  blocking_keys: ["email_normalized", "domain_canonical"]
+  exact_match_fields: ["email_normalized"]
+  fuzzy:
+    enabled: true
+    fields: ["company_name_clean", "full_name"]
+    threshold: 85  # 0-100 similarity score
+    algorithm: "token_sort_ratio"
+  survivorship:
+    strategy: "most_complete"  # most_complete | most_recent | manual
+
+scoring:
+  rubric:
+    completeness:
+      weight: 0.30
+      required_fields: ["email", "first_name", "last_name", "company", "domain"]
+      bonus_fields: ["phone", "title", "industry", "city", "country"]
+    consistency:
+      weight: 0.25
+      checks: ["email_format", "domain_format", "phone_format", "name_casing"]
+    connectedness:
+      weight: 0.25
+      checks: ["has_company_match", "email_domain_matches_company", "has_enrichment_source"]
+    currentness:
+      weight: 0.20
+      stale_threshold_days: 180
+      date_fields: ["last_modified", "created_at"]
+  tiers:
+    ai_ready:
+      min_score: 0.80
+      label: "AI-Ready"
+    needs_work:
+      min_score: 0.50
+      label: "Needs Work"
+    not_ready:
+      min_score: 0.0
+      label: "Not AI-Ready"
+
+reporting:
+  output_format: "terminal"  # terminal | json | csv
+  show_field_breakdown: true
+  show_duplicate_clusters: true
