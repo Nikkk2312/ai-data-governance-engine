@@ -22,6 +22,15 @@ normalization:
   names:
     proper_case: true
     fix_all_caps: true
+  country:
+    standardize: true
+    infer_from_email_tld: true
+  phone:
+    default_region: "US"
+    format: "e164"
+  job_title:
+    expand_abbreviations: true
+    standardize_case: true
 
 deduplication:
   blocking_keys: ["email_normalized", "domain_canonical"]
@@ -33,6 +42,11 @@ deduplication:
     algorithm: "token_sort_ratio"
   survivorship:
     strategy: "most_complete"  # most_complete | most_recent | manual
+  lead_to_account:
+    enabled: true
+    domain_field: "domain_canonical"
+    company_field: "company_clean"
+    threshold: 80
 
 scoring:
   rubric:
@@ -60,6 +74,52 @@ scoring:
     not_ready:
       min_score: 0.0
       label: "Not AI-Ready"
+
+icp:
+  company_size:
+    weight: 0.20
+    ideal_range: [50, 5000]
+    scoring: "range"
+  seniority:
+    weight: 0.25
+    ideal_values: ["C-Level", "VP", "Director"]
+    partial_values: ["Senior", "Manager"]
+    scoring: "categorical"
+  department:
+    weight: 0.20
+    ideal_values: ["Sales", "Marketing", "Revenue Operations", "Growth"]
+    partial_values: ["Operations", "Business Development", "Product"]
+    scoring: "categorical"
+  email_quality:
+    weight: 0.15
+    scoring: "deliverability"
+  data_completeness:
+    weight: 0.10
+    min_fields: 7
+    scoring: "completeness"
+  domain_presence:
+    weight: 0.10
+    scoring: "boolean"
+
+compliance:
+  pii_detection: true
+  gdpr_flagging: true
+  ccpa_flagging: true
+  auto_mask_high_risk: false
+  masking_method: "hash"  # hash | partial | redact
+
+validation:
+  rules: []  # Empty = auto-detect from column names
+  skip_smtp: true
+  check_email_security: true  # SPF/DKIM/DMARC
+
+health:
+  weights:
+    completeness: 0.25
+    validity: 0.25
+    uniqueness: 0.20
+    freshness: 0.15
+    compliance: 0.15
 
 reporting:
   output_format: "terminal"  # terminal | json | csv

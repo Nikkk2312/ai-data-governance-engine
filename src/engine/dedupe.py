@@ -123,6 +123,126 @@ def merge_duplicates(df: pd.DataFrame, clusters: list[set[int]], strategy: str =
     return df.drop(index=list(rows_to_drop)).reset_index(drop=True)
 
 
+def lead_to_account_match(
+    leads_df: pd.DataFrame,
+    accounts_df: pd.DataFrame | None = None,
+    domain_field: str = "domain_canonical",
+    company_field: str = "company_clean",
+    threshold: int = 80,
+) -> pd.DataFrame:
+    """Match leads to accounts by domain and fuzzy company name.
+
+    If accounts_df is None, auto-generate account groupings from the leads.
+    """
+    leads = leads_df.copy()
+    leads["account_id"] = None
+    leads["account_match_method"] = None
+    leads["account_match_score"] = None
+
+    if accounts_df is not None:
+        # Match against provided accounts
+        for idx, row in leads.iterrows():
+            domain = row.get(domain_field)
+            company = row.get(company_field)
+
+            # Domain exact match
+            if pd.notna(domain) and domain_field in accounts_df.columns:
+                matches = accounts_df[accounts_df[domain_field] == domain]
+                if len(matches) > 0:
+                    leads.at[idx, "account_id"] = str(matches.index[0])
+                    leads.at[idx, "account_match_method"] = "domain_exact"
+                    leads.at[idx, "account_match_score"] = 100.0
+                    continue
+
+            # Fuzzy company match
+            if pd.notna(company) and company_field in accounts_df.columns:
+                best_score = 0
+                best_idx = None
+                for aidx, arow in accounts_df.iterrows():
+                    acompany = arow.get(company_field)
+                    if pd.notna(acompany):
+                        score = fuzz.token_sort_ratio(str(company), str(acompany))
+                        if score > best_score and score >= threshold:
+                            best_score = score
+                            best_idx = aidx
+
+                if best_idx is not None:
+                    leads.at[idx, "account_id"] = str(best_idx)
+                    leads.at[idx, "account_match_method"] = "company_fuzzy"
+                    leads.at[idx, "account_match_score"] = float(best_score)
+    else:
+        # Auto-generate accounts from leads by grouping on domain
+        account_map = {}
+        account_counter = 0
+
+        for idx, row in leads.iterrows():
+            domain = row.get(domain_field)
+            company = row.get(company_field)
+
+            key = str(domain).lower() if pd.notna(domain) else None
+
+            if key and key in account_map:
+                leads.at[idx, "account_id"] = account_map[key]
+                leads.at[idx, "account_match_method"] = "domain_group"
+                leads.at[idx, "account_match_score"] = 100.0
+            elif key:
+                account_counter += 1
+                acct_id = f"ACCT-{account_counter:04d}"
+                account_map[key] = acct_id
+                leads.at[idx, "account_id"] = acct_id
+                leads.at[idx, "account_match_method"] = "domain_group"
+                leads.at[idx, "account_match_score"] = 100.0
+
+    return leads
+
+
+def cross_object_dedupe(
+    df: pd.DataFrame,
+    match_fields: list[str],
+    threshold: int = 85,
+) -> list[dict]:
+    """Find potential duplicate records across different object types or sources."""
+    pairs = []
+    seen = set()
+
+    source_col = None
+    for col in df.columns:
+        if col.lower() in ("source", "data_source", "object_type", "record_type"):
+            source_col = col
+            break
+
+    for i in range(len(df)):
+        for j in range(i + 1, min(i + 100, len(df))):  # Limit comparisons
+            pair_key = (i, j)
+            if pair_key in seen:
+                continue
+
+            scores = []
+            for field in match_fields:
+                if field not in df.columns:
+                    continue
+                val_a = str(df.iloc[i][field]) if pd.notna(df.iloc[i][field]) else ""
+                val_b = str(df.iloc[j][field]) if pd.notna(df.iloc[j][field]) else ""
+                if val_a and val_b:
+                    scores.append(fuzz.token_sort_ratio(val_a, val_b))
+
+            if scores:
+                avg = sum(scores) / len(scores)
+                if avg >= threshold:
+                    seen.add(pair_key)
+                    pair_info = {
+                        "record_a": i,
+                        "record_b": j,
+                        "similarity": round(avg, 2),
+                    }
+                    if source_col:
+                        pair_info["source_a"] = df.iloc[i].get(source_col)
+                        pair_info["source_b"] = df.iloc[j].get(source_col)
+                    pairs.append(pair_info)
+
+    return pairs
+
+
 def deduplicate(df: pd.DataFrame, config: dict) -> tuple[pd.DataFrame, dict]:
     """Run the full deduplication pipeline. Returns cleaned df and stats."""
     dedup_cfg = config.get("deduplication", {})

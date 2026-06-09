@@ -173,6 +173,33 @@
             font-size: 0.9rem;
         }
         .btn-run:hover { opacity: 0.9; }
+        .btn-run-all {
+            background: linear-gradient(135deg, #f59e0b, #d97706);
+            color: white;
+            padding: 12px 24px;
+            font-size: 0.9rem;
+        }
+        .btn-run-all:hover { opacity: 0.9; }
+        .btn-run-all:disabled { opacity: 0.4; cursor: not-allowed; }
+
+        /* Run-all progress */
+        .run-all-container { max-width: 600px; margin: 40px auto; }
+        .run-all-step {
+            display: flex; align-items: center; gap: 12px;
+            padding: 10px 0; border-bottom: 1px solid var(--border);
+            font-size: 0.85rem;
+        }
+        .run-all-step .step-icon {
+            width: 24px; height: 24px; border-radius: 50%;
+            display: flex; align-items: center; justify-content: center;
+            font-size: 0.7rem; font-weight: 600;
+            background: var(--bg-secondary); border: 1px solid var(--border);
+        }
+        .run-all-step.done .step-icon { background: #064e3b; border-color: var(--accent-green); color: var(--accent-green); }
+        .run-all-step.running .step-icon { background: #1e3a5f; border-color: var(--accent-blue); color: var(--accent-blue); }
+        .run-all-step.error .step-icon { background: #7f1d1d; border-color: var(--accent-red); color: var(--accent-red); }
+        .run-all-step .step-label { flex: 1; }
+        .run-all-step .step-result { font-size: 0.75rem; color: var(--text-dim); }
 
         /* Table */
         .table-wrap { overflow-x: auto; border-radius: 8px; border: 1px solid var(--border); }
@@ -285,23 +312,38 @@
                 <li data-step="normalize">
                     <span class="step-num">3</span> Normalize
                 </li>
+                <li data-step="phone">
+                    <span class="step-num">4</span> Phone Validation
+                </li>
                 <li data-step="deduplicate">
-                    <span class="step-num">4</span> Deduplicate
+                    <span class="step-num">5</span> Deduplicate
                 </li>
                 <li data-step="validate">
-                    <span class="step-num">5</span> Validate Emails
+                    <span class="step-num">6</span> Validate Emails
                 </li>
                 <li data-step="enrich">
-                    <span class="step-num">6</span> Enrich
+                    <span class="step-num">7</span> Enrich
                 </li>
                 <li data-step="classify">
-                    <span class="step-num">7</span> Classify Titles
+                    <span class="step-num">8</span> Classify Titles
                 </li>
                 <li data-step="score">
-                    <span class="step-num">8</span> AI-Readiness Score
+                    <span class="step-num">9</span> AI-Readiness Score
+                </li>
+                <li data-step="compliance">
+                    <span class="step-num">10</span> Compliance Scan
+                </li>
+                <li data-step="icp">
+                    <span class="step-num">11</span> ICP Scoring
+                </li>
+                <li data-step="lead_to_account">
+                    <span class="step-num">12</span> Lead-to-Account
                 </li>
                 <li data-step="monitor">
-                    <span class="step-num">9</span> Freshness Monitor
+                    <span class="step-num">13</span> Freshness Monitor
+                </li>
+                <li data-step="health">
+                    <span class="step-num">14</span> Health Dashboard
                 </li>
             </ul>
 
@@ -347,12 +389,17 @@
                 <!-- Dynamic views rendered by JS -->
                 <div id="view-profile" style="display:none;"></div>
                 <div id="view-normalize" style="display:none;"></div>
+                <div id="view-phone" style="display:none;"></div>
                 <div id="view-deduplicate" style="display:none;"></div>
                 <div id="view-validate" style="display:none;"></div>
                 <div id="view-enrich" style="display:none;"></div>
                 <div id="view-classify" style="display:none;"></div>
                 <div id="view-score" style="display:none;"></div>
+                <div id="view-compliance" style="display:none;"></div>
+                <div id="view-icp" style="display:none;"></div>
+                <div id="view-lead_to_account" style="display:none;"></div>
                 <div id="view-monitor" style="display:none;"></div>
+                <div id="view-health" style="display:none;"></div>
             </div>
         </main>
     </div>
@@ -396,13 +443,18 @@
         const titles = {
             upload: ['Upload Data', 'Start by uploading a CSV, JSON, or Excel file'],
             profile: ['Profile & Inspect', 'Column-level data quality analysis'],
-            normalize: ['Normalize', 'Standardize emails, domains, company names, and formatting'],
+            normalize: ['Normalize', 'Standardize emails, domains, company names, countries, and job titles'],
+            phone: ['Phone Validation', 'Normalize to E.164 format, detect carrier and phone type'],
             deduplicate: ['Deduplicate', 'Resolve duplicate records using blocking + fuzzy matching'],
             validate: ['Validate Emails', 'Check syntax, MX records, role-based, and disposable detection'],
-            enrich: ['Enrich', 'Fill missing data from DNS, website parsing, and Wikidata'],
+            enrich: ['Enrich', 'Fill missing data from DNS, website parsing, and Wikidata (200+ tech signatures)'],
             classify: ['Classify Titles', 'Map job titles to seniority levels and business functions'],
             score: ['AI-Readiness Score', 'Score every record on the 4-C rubric (Complete, Consistent, Connected, Current)'],
+            compliance: ['Compliance Scan', 'PII detection, GDPR flagging, CCPA flagging, data masking'],
+            icp: ['ICP Scoring', 'Score leads against Ideal Customer Profile — multi-dimensional fit analysis'],
+            lead_to_account: ['Lead-to-Account', 'Match leads to accounts by domain and fuzzy company name'],
             monitor: ['Freshness Monitor', 'Detect stale records and decay risk (90-day cliff)'],
+            health: ['Health Dashboard', 'Single-number data quality score with dimensional breakdown'],
         };
         document.getElementById('page-title').textContent = titles[stepName]?.[0] || '';
         document.getElementById('page-desc').textContent = titles[stepName]?.[1] || '';
@@ -489,54 +541,117 @@
             </div>
             <div class="section-title">Data Preview</div>
             ${renderTable(data.preview)}
-            <div style="margin-top:20px; text-align:center;">
+            <div style="margin-top:20px; text-align:center; display:flex; gap:12px; justify-content:center; flex-wrap:wrap;">
                 <button class="btn btn-run" onclick="runStage('normalize')">Next: Normalize Data &rarr;</button>
+                <button class="btn btn-run-all" onclick="runAllSteps()">Run All Steps (Auto-Pipeline)</button>
             </div>
         `;
         document.querySelector('[data-step="profile"]').classList.add('completed');
     }
 
-    const stageEstimates = {
-        normalize: '~2s',
-        deduplicate: '~3s',
-        validate: '~25-30s (checking MX records for each domain)',
-        enrich: '~30-60s (fetching websites + Wikidata API)',
-        classify: '~2s',
-        score: '~2s',
-        monitor: '~1s',
+    // Stages that take longer need slower simulated progress
+    const stageSpeeds = {
+        normalize: { rate: 12, pause: 85 },
+        phone: { rate: 6, pause: 75 },
+        deduplicate: { rate: 8, pause: 80 },
+        validate: { rate: 1.2, pause: 70 },
+        enrich: { rate: 0.8, pause: 65 },
+        classify: { rate: 12, pause: 85 },
+        score: { rate: 14, pause: 88 },
+        compliance: { rate: 10, pause: 82 },
+        icp: { rate: 12, pause: 85 },
+        lead_to_account: { rate: 10, pause: 80 },
+        monitor: { rate: 16, pause: 90 },
+        health: { rate: 18, pause: 92 },
+        rules: { rate: 14, pause: 88 },
     };
 
     async function runStage(stage) {
         const view = document.getElementById('view-' + stage);
         showView(stage);
-        const estimate = stageEstimates[stage] || '';
-        const estimateHtml = estimate ? `<div style="margin-top:8px;font-size:0.8rem;color:var(--text-dim);">Estimated time: ${estimate}</div>` : '';
-        view.innerHTML = `<div class="loading"><span class="spinner"></span>Running ${stage}...</div>${estimateHtml}<div id="timer" style="text-align:center;font-size:0.85rem;color:var(--accent-blue);margin-top:12px;">0.0s elapsed</div>`;
+        const stageLabel = stage.charAt(0).toUpperCase() + stage.slice(1);
+
+        view.innerHTML = `
+            <div style="max-width:480px;margin:60px auto;text-align:center;">
+                <div class="spinner" style="width:32px;height:32px;border-width:3px;margin:0 auto 20px;"></div>
+                <h3 style="margin-bottom:6px;">Running ${stageLabel}...</h3>
+                <p style="color:var(--text-dim);font-size:0.8rem;margin-bottom:24px;">This may take a moment. Please don't close this window.</p>
+                <div class="progress-bar" style="height:10px;border-radius:5px;">
+                    <div class="progress-fill" id="stage-progress" style="width:0%;border-radius:5px;"></div>
+                </div>
+                <div id="stage-pct" style="font-size:1.1rem;font-weight:600;color:var(--accent-blue);margin-top:12px;">0%</div>
+                <div id="stage-status" style="font-size:0.75rem;color:var(--text-dim);margin-top:8px;">Processing records...</div>
+            </div>`;
+
+        // Simulate progress that slows down as it approaches the pause point
+        const speed = stageSpeeds[stage] || { rate: 5, pause: 75 };
+        let progress = 0;
+        const statusMsgs = [
+            [0, 'Initializing...'],
+            [8, 'Loading dataset...'],
+            [15, 'Processing records...'],
+            [35, 'Analyzing data patterns...'],
+            [55, 'Applying transformations...'],
+            [70, 'Finalizing results...'],
+        ];
+
+        const progressInterval = setInterval(() => {
+            const bar = document.getElementById('stage-progress');
+            const pct = document.getElementById('stage-pct');
+            const statusEl = document.getElementById('stage-status');
+            if (!bar) { clearInterval(progressInterval); return; }
+
+            // Slow down as we approach the pause ceiling
+            const remaining = speed.pause - progress;
+            const step = Math.max(0.1, remaining * speed.rate * 0.01);
+            progress = Math.min(progress + step, speed.pause);
+
+            const rounded = Math.round(progress);
+            bar.style.width = rounded + '%';
+            pct.textContent = rounded + '%';
+
+            // Update status message
+            for (let i = statusMsgs.length - 1; i >= 0; i--) {
+                if (rounded >= statusMsgs[i][0]) {
+                    if (statusEl) statusEl.textContent = statusMsgs[i][1];
+                    break;
+                }
+            }
+        }, 200);
 
         const startTime = Date.now();
-        const timerInterval = setInterval(() => {
-            const el = document.getElementById('timer');
-            if (el) el.textContent = ((Date.now() - startTime) / 1000).toFixed(1) + 's elapsed';
-        }, 100);
-
-        const res = await fetch(`/api/${state.sessionId}/${stage}`, { method: 'POST' });
-        clearInterval(timerInterval);
+        const apiStage = stage === 'lead_to_account' ? 'lead-to-account' : stage;
+        const res = await fetch(`/api/${state.sessionId}/${apiStage}`, { method: 'POST' });
+        clearInterval(progressInterval);
         const data = await res.json();
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+
+        // Snap to 100%
+        const bar = document.getElementById('stage-progress');
+        const pct = document.getElementById('stage-pct');
+        const statusEl = document.getElementById('stage-status');
+        if (bar) bar.style.width = '100%';
+        if (pct) { pct.textContent = '100%'; pct.style.color = 'var(--accent-green)'; }
+        if (statusEl) statusEl.textContent = 'Complete!';
+
+        // Brief pause to show 100% before rendering results
+        await new Promise(r => setTimeout(r, 400));
 
         state.stagesCompleted.push(stage);
         document.querySelector(`[data-step="${stage}"]`).classList.add('completed');
 
         renderStageResult(stage, data, elapsed);
-        showToast(stage.charAt(0).toUpperCase() + stage.slice(1) + ` complete (${elapsed}s)`);
+        showToast(stageLabel + ' complete');
     }
 
     function renderStageResult(stage, data, elapsed) {
         const view = document.getElementById('view-' + stage);
-        const nextStages = ['normalize','deduplicate','validate','enrich','classify','score','monitor'];
+        const nextStages = ['normalize','phone','deduplicate','validate','enrich','classify','score','compliance','icp','lead_to_account','monitor','health'];
         const idx = nextStages.indexOf(stage);
         const nextStage = nextStages[idx + 1];
-        const nextBtn = nextStage ? `<button class="btn btn-run" onclick="runStage('${nextStage}')">Next: ${nextStage.charAt(0).toUpperCase()+nextStage.slice(1)} &rarr;</button>` : '<span class="badge badge-green" style="font-size:0.9rem;padding:8px 16px;">Pipeline Complete!</span>';
+        const stageLabels = {phone:'Phone Validation',lead_to_account:'Lead-to-Account',icp:'ICP Scoring',compliance:'Compliance Scan',health:'Health Dashboard'};
+        const nextLabel = nextStage ? (stageLabels[nextStage] || (nextStage.charAt(0).toUpperCase()+nextStage.slice(1))) : '';
+        const nextBtn = nextStage ? `<button class="btn btn-run" onclick="runStage('${nextStage}')">Next: ${nextLabel} &rarr;</button>` : '<span class="badge badge-green" style="font-size:0.9rem;padding:8px 16px;">Pipeline Complete!</span>';
 
         let resultHtml = '';
 
@@ -547,6 +662,14 @@
                     <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
                 </div>
                 <div class="card"><h3>New Columns</h3><p style="color:var(--accent-green);font-size:0.85rem;">${(data.new_columns||[]).join(', ') || 'None'}</p></div>
+            `;
+        } else if (stage === 'phone') {
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card"><h3>Phones Normalized</h3><div class="metric blue">${data.phones_normalized||0}</div></div>
+                    <div class="card"><h3>Valid Phones</h3><div class="metric green">${data.valid_phones||0}</div></div>
+                    <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
+                </div>
             `;
         } else if (stage === 'deduplicate') {
             const s = data.stats || {};
@@ -569,9 +692,11 @@
         } else if (stage === 'enrich') {
             resultHtml = `
                 <div class="grid grid-4">
-                    <div class="card"><h3>Fields Enriched</h3><div class="metric green">${data.fields_enriched||0}</div></div>
-                    <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
+                    <div class="card"><h3>Fields Added</h3><div class="metric green">${data.fields_added||0}</div></div>
+                    <div class="card"><h3>Records Enriched</h3><div class="metric blue">${data.records_enriched||0}</div></div>
+                    <div class="card"><h3>Total Records</h3><div class="metric">${data.records||data.total_records||0}</div></div>
                 </div>
+                ${data.new_columns ? `<div class="card"><h3>New Columns</h3><p style="color:var(--accent-green);font-size:0.85rem;">${data.new_columns.join(', ')}</p></div>` : ''}
             `;
         } else if (stage === 'classify') {
             resultHtml = `
@@ -601,6 +726,43 @@
                 </div>
                 <div class="card"><h3>4-C Rubric Breakdown</h3>${barsHtml}</div>
             `;
+        } else if (stage === 'compliance') {
+            const r = data.report || {};
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card"><h3>PII Columns Found</h3><div class="metric red">${r.pii_columns_detected||0}</div></div>
+                    <div class="card"><h3>High Risk</h3><div class="metric red">${r.high_risk_columns||0}</div></div>
+                    <div class="card"><h3>GDPR Records</h3><div class="metric yellow">${r.gdpr_records||0}</div><div class="metric-label">${r.gdpr_percentage||0}%</div></div>
+                    <div class="card"><h3>CCPA Records</h3><div class="metric yellow">${r.ccpa_records||0}</div><div class="metric-label">${r.ccpa_percentage||0}%</div></div>
+                </div>
+                <div class="card"><h3>Compliance Risk Score</h3>
+                    <div class="metric ${(r.compliance_risk_score||0) > 50 ? 'red' : ((r.compliance_risk_score||0) > 25 ? 'yellow' : 'green')}">${r.compliance_risk_score||0}/100</div>
+                    <div class="progress-bar" style="margin-top:8px;"><div class="progress-fill" style="width:${r.compliance_risk_score||0}%;background:${(r.compliance_risk_score||0)>50?'var(--accent-red)':((r.compliance_risk_score||0)>25?'var(--accent-yellow)':'var(--accent-green)')}"></div></div>
+                </div>
+            `;
+        } else if (stage === 'icp') {
+            const tiers = data.tier_distribution || {};
+            const avg = data.average_icp_score || 0;
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card"><h3>Tier A (Ideal)</h3><div class="metric green">${tiers['Tier A']||0}</div></div>
+                    <div class="card"><h3>Tier B (Good)</h3><div class="metric blue">${tiers['Tier B']||0}</div></div>
+                    <div class="card"><h3>Tier C (Moderate)</h3><div class="metric yellow">${tiers['Tier C']||0}</div></div>
+                    <div class="card"><h3>Tier D (Poor)</h3><div class="metric red">${tiers['Tier D']||0}</div></div>
+                </div>
+                <div class="card"><h3>Average ICP Score</h3>
+                    <div class="metric blue">${Math.round(avg*100)}%</div>
+                    <div class="progress-bar" style="margin-top:8px;"><div class="progress-fill" style="width:${Math.round(avg*100)}%"></div></div>
+                </div>
+            `;
+        } else if (stage === 'lead_to_account') {
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card"><h3>Leads Matched</h3><div class="metric green">${data.leads_matched||0}</div></div>
+                    <div class="card"><h3>Unique Accounts</h3><div class="metric blue">${data.unique_accounts||0}</div></div>
+                    <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
+                </div>
+            `;
         } else if (stage === 'monitor') {
             const dr = data.decay_report || {};
             const risk = dr.risk_distribution || {};
@@ -612,14 +774,39 @@
                     <div class="card"><h3>Low Risk</h3><div class="metric green">${risk.low||0}</div></div>
                 </div>
             `;
+        } else if (stage === 'health') {
+            const h = data.health || {};
+            const grade = h.grade || '?';
+            const gradeColor = grade==='A'?'green':(grade==='B'?'blue':(grade==='C'?'yellow':'red'));
+            let dimBars = '';
+            for (const dim of ['completeness','validity','uniqueness','freshness','compliance']) {
+                const val = h[dim] || 0;
+                const barColor = val >= 80 ? 'bar-fill-green' : (val >= 60 ? 'bar-fill-yellow' : 'bar-fill-red');
+                dimBars += `<div class="bar-row"><span class="bar-label">${dim}</span><div class="bar-track"><div class="bar-fill ${barColor}" style="width:${val}%"></div></div><span class="bar-value">${val}%</span></div>`;
+            }
+            let issuesHtml = '';
+            if (h.issues && h.issues.length) {
+                issuesHtml = '<div class="card" style="margin-top:16px"><h3>Issues</h3>';
+                for (const issue of h.issues) {
+                    const ic = issue.severity==='high'?'red':'yellow';
+                    issuesHtml += `<div style="padding:8px 0;border-bottom:1px solid var(--border);"><span class="badge badge-${ic}">${issue.severity}</span> <span style="margin-left:8px;font-size:0.85rem;">${issue.message}</span></div>`;
+                }
+                issuesHtml += '</div>';
+            }
+            resultHtml = `
+                <div class="grid grid-4">
+                    <div class="card" style="text-align:center;"><h3>Overall Score</h3><div class="metric ${gradeColor}" style="font-size:3rem;">${h.overall||0}</div><div class="metric-label">out of 100</div></div>
+                    <div class="card" style="text-align:center;"><h3>Grade</h3><div class="metric ${gradeColor}" style="font-size:3rem;">${grade}</div></div>
+                    <div class="card"><h3>Issues Found</h3><div class="metric ${h.issue_count?'red':'green'}">${h.issue_count||0}</div></div>
+                </div>
+                <div class="card"><h3>Dimensional Breakdown</h3>${dimBars}</div>
+                ${issuesHtml}
+            `;
         }
 
-        const elapsedBadge = elapsed ? `<span class="badge badge-blue" style="float:right;">Completed in ${elapsed}s</span>` : '';
         view.innerHTML = `
-            ${elapsedBadge}
             ${resultHtml}
-            <div class="section-title">Data Preview</div>
-            ${renderTable(data.preview || [])}
+            ${(data.preview && stage !== 'health') ? `<div class="section-title">Data Preview</div>${renderTable(data.preview || [])}` : ''}
             <div style="margin-top:20px; text-align:center;">
                 ${nextBtn}
             </div>
@@ -652,6 +839,13 @@
                 } else if (c === 'decay_risk') {
                     const cls = val === 'low' ? 'badge-green' : (val === 'critical' ? 'badge-red' : 'badge-yellow');
                     val = `<span class="badge ${cls}">${val}</span>`;
+                } else if (c === 'icp_tier') {
+                    const cls = val === 'Tier A' ? 'badge-green' : (val === 'Tier B' ? 'badge-blue' : (val === 'Tier C' ? 'badge-yellow' : 'badge-red'));
+                    val = `<span class="badge ${cls}">${val}</span>`;
+                } else if (c === 'gdpr_flag' || c === 'ccpa_flag') {
+                    val = val ? '<span class="badge badge-red">Yes</span>' : '<span class="badge badge-green">No</span>';
+                } else if (c === 'icp_score') {
+                    val = (parseFloat(val) * 100).toFixed(0) + '%';
                 } else {
                     val = String(val).substring(0, 35);
                 }
@@ -667,6 +861,148 @@
         toast.textContent = msg;
         toast.style.display = 'block';
         setTimeout(() => toast.style.display = 'none', 3000);
+    }
+
+    // Run All Steps — single click auto-pipeline
+    const RUN_ALL_STEPS = [
+        { key: 'normalize', label: 'Normalize' },
+        { key: 'validate', label: 'Validate Emails' },
+        { key: 'deduplicate', label: 'Deduplicate' },
+        { key: 'enrich', label: 'Enrich' },
+        { key: 'score', label: 'Data Quality Score' },
+        { key: 'classify_industry', label: 'Industry Classification' },
+        { key: 'buyer_persona', label: 'Buyer Persona' },
+        { key: 'standardize_titles', label: 'Title Standardization' },
+        { key: 'phone_intel', label: 'Phone Intelligence' },
+        { key: 'bounce_prediction', label: 'Bounce Prediction' },
+        { key: 'health_scan', label: 'Health Center Scan' },
+    ];
+
+    async function runAllSteps() {
+        if (!state.sessionId) return;
+
+        // Switch to a run-all view
+        const view = document.getElementById('view-profile');
+        showView('profile');
+        document.getElementById('page-title').textContent = 'Running Full Pipeline';
+        document.getElementById('page-desc').textContent = 'Executing all steps automatically...';
+
+        let stepsHtml = RUN_ALL_STEPS.map((s, i) => `
+            <div class="run-all-step" id="ra-step-${s.key}">
+                <div class="step-icon">${i+1}</div>
+                <div class="step-label">${s.label}</div>
+                <div class="step-result" id="ra-result-${s.key}">Pending</div>
+            </div>
+        `).join('');
+
+        view.innerHTML = `
+            <div class="run-all-container">
+                <div class="card">
+                    <h3>Auto-Pipeline Progress</h3>
+                    <div class="progress-bar" style="height:8px; margin-bottom:16px;">
+                        <div class="progress-fill" id="ra-progress" style="width:0%"></div>
+                    </div>
+                    <div id="ra-status" style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:16px;">Starting pipeline...</div>
+                    ${stepsHtml}
+                </div>
+                <div id="ra-summary" style="margin-top:16px;"></div>
+            </div>
+        `;
+
+        // Call the run-all API
+        const statusEl = document.getElementById('ra-status');
+
+        // Simulate progress while waiting
+        let progress = 0;
+        const progressInterval = setInterval(() => {
+            const bar = document.getElementById('ra-progress');
+            if (!bar) { clearInterval(progressInterval); return; }
+            progress = Math.min(progress + 0.8, 90);
+            bar.style.width = progress + '%';
+
+            // Animate which step is "running"
+            const stepIdx = Math.min(Math.floor(progress / (90 / RUN_ALL_STEPS.length)), RUN_ALL_STEPS.length - 1);
+            for (let i = 0; i < RUN_ALL_STEPS.length; i++) {
+                const el = document.getElementById('ra-step-' + RUN_ALL_STEPS[i].key);
+                const resEl = document.getElementById('ra-result-' + RUN_ALL_STEPS[i].key);
+                if (i < stepIdx) {
+                    el.classList.add('done'); el.classList.remove('running');
+                    if (resEl.textContent === 'Pending') resEl.textContent = 'Done';
+                } else if (i === stepIdx) {
+                    el.classList.add('running'); el.classList.remove('done');
+                    resEl.textContent = 'Running...';
+                }
+            }
+            if (statusEl) statusEl.textContent = `Running ${RUN_ALL_STEPS[stepIdx]?.label || ''}...`;
+        }, 300);
+
+        const startTime = Date.now();
+        const res = await fetch(`/api/${state.sessionId}/run-all`, { method: 'POST' });
+        clearInterval(progressInterval);
+        const data = await res.json();
+        const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+
+        // Fill in the progress to 100%
+        const bar = document.getElementById('ra-progress');
+        if (bar) bar.style.width = '100%';
+
+        // Update each step status from response
+        const results = data.results || {};
+        const errs = data.errors || [];
+        const errKeys = errs.map(e => e.step);
+
+        for (const s of RUN_ALL_STEPS) {
+            const el = document.getElementById('ra-step-' + s.key);
+            const resEl = document.getElementById('ra-result-' + s.key);
+            if (errKeys.includes(s.key)) {
+                el.classList.add('error'); el.classList.remove('running', 'done');
+                const errMsg = errs.find(e => e.step === s.key)?.error || 'Error';
+                resEl.textContent = errMsg.substring(0, 50);
+                resEl.style.color = 'var(--accent-red)';
+            } else {
+                el.classList.add('done'); el.classList.remove('running');
+                // Show key metric
+                const r = results[s.key] || {};
+                if (s.key === 'normalize') resEl.textContent = `${(r.new_columns||[]).length} columns added`;
+                else if (s.key === 'validate') resEl.textContent = JSON.stringify(r.validation_summary || {}).substring(0, 40);
+                else if (s.key === 'deduplicate') resEl.textContent = `${r.duplicates_found||0} duplicates removed`;
+                else if (s.key === 'enrich') resEl.textContent = `${r.fields_added||0} fields, ${r.records_enriched||0} records`;
+                else if (s.key === 'score') resEl.textContent = JSON.stringify(r.tier_distribution || {}).substring(0, 40);
+                else if (s.key === 'health_scan') resEl.textContent = `Grade: ${r.health_grade||'?'}, Score: ${r.overall_score||0}`;
+                else resEl.textContent = 'Done';
+                resEl.style.color = 'var(--accent-green)';
+            }
+        }
+
+        // Mark all sidebar steps as complete
+        const sidebarSteps = ['normalize','phone','deduplicate','validate','enrich','classify','score','compliance','icp','lead_to_account','monitor','health'];
+        for (const s of sidebarSteps) {
+            document.querySelector(`[data-step="${s}"]`)?.classList.add('completed');
+        }
+
+        // Summary
+        if (statusEl) {
+            statusEl.innerHTML = data.pipeline_complete
+                ? `<span style="color:var(--accent-green); font-weight:600;">Pipeline complete!</span> ${data.steps_completed}/${data.steps_total} steps in ${elapsed}s`
+                : `<span style="color:var(--accent-yellow); font-weight:600;">Pipeline finished with ${errs.length} error(s)</span>`;
+        }
+
+        const summaryEl = document.getElementById('ra-summary');
+        if (summaryEl) {
+            summaryEl.innerHTML = `
+                <div class="card">
+                    <h3>Pipeline Summary</h3>
+                    <div class="grid grid-4">
+                        <div><div class="metric green">${data.steps_completed}</div><div class="metric-label">Steps Completed</div></div>
+                        <div><div class="metric blue">${data.final_records}</div><div class="metric-label">Final Records</div></div>
+                        <div><div class="metric purple">${data.final_columns}</div><div class="metric-label">Final Columns</div></div>
+                        <div><div class="metric">${elapsed}s</div><div class="metric-label">Total Time</div></div>
+                    </div>
+                </div>
+            `;
+        }
+
+        showToast(`Pipeline complete: ${data.steps_completed}/${data.steps_total} steps`);
     }
     </script>
 </body>

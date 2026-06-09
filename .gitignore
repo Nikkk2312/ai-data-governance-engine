@@ -36,3 +36,6 @@ data/*.json
 pgdata/
 n8n_data/
 ollama_data/
+
+# Internal notes
+competitor-feature-gap-analysis.md

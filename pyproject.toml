@@ -18,12 +18,16 @@ dependencies = [
     "pyyaml>=6.0",
     "typer[all]>=0.9",
     "rich>=13.0",
+    "numpy>=1.26",
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+    "dnspython>=2.4",
+    "httpx>=0.25",
+    "beautifulsoup4>=4.12",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=7.4", "ruff>=0.1"]
-email-validation = ["dnspython>=2.4"]
-enrichment = ["httpx>=0.25", "beautifulsoup4>=4.12"]
 
 [project.scripts]
 forge = "engine.cli:app"

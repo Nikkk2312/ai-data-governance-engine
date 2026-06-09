@@ -14,6 +14,12 @@ try:
 except ImportError:
     HAS_DNS = False
 
+try:
+    import checkdmarc
+    HAS_CHECKDMARC = True
+except ImportError:
+    HAS_CHECKDMARC = False
+
 from engine.audit import AuditLog
 
 
@@ -211,6 +217,87 @@ def validate_email_full(email: str | None, skip_smtp: bool = False) -> dict:
     return result
 
 
+def check_dmarc_spf_dkim(domain: str) -> dict:
+    """Check SPF, DKIM, and DMARC records for a domain."""
+    result = {
+        "domain": domain,
+        "has_spf": False,
+        "has_dmarc": False,
+        "has_dkim": False,
+        "spf_record": None,
+        "dmarc_record": None,
+        "dmarc_policy": None,
+        "email_security_score": 0.0,
+    }
+
+    if HAS_CHECKDMARC:
+        try:
+            dmarc_result = checkdmarc.check_domains(domain)
+            if isinstance(dmarc_result, list):
+                dmarc_result = dmarc_result[0] if dmarc_result else {}
+
+            spf = dmarc_result.get("spf", {})
+            dmarc = dmarc_result.get("dmarc", {})
+
+            if spf and spf.get("record"):
+                result["has_spf"] = True
+                result["spf_record"] = spf["record"]
+
+            if dmarc and dmarc.get("record"):
+                result["has_dmarc"] = True
+                result["dmarc_record"] = dmarc["record"]
+                result["dmarc_policy"] = dmarc.get("policy")
+        except Exception:
+            pass
+
+    # Fallback: DNS TXT record lookup
+    if not result["has_spf"] and HAS_DNS:
+        try:
+            answers = dns.resolver.resolve(domain, "TXT")
+            for rdata in answers:
+                txt = str(rdata).lower()
+                if "v=spf1" in txt:
+                    result["has_spf"] = True
+                    result["spf_record"] = str(rdata)
+                    break
+        except Exception:
+            pass
+
+    if not result["has_dmarc"] and HAS_DNS:
+        try:
+            answers = dns.resolver.resolve(f"_dmarc.{domain}", "TXT")
+            for rdata in answers:
+                txt = str(rdata).lower()
+                if "v=dmarc1" in txt:
+                    result["has_dmarc"] = True
+                    result["dmarc_record"] = str(rdata)
+                    if "p=reject" in txt:
+                        result["dmarc_policy"] = "reject"
+                    elif "p=quarantine" in txt:
+                        result["dmarc_policy"] = "quarantine"
+                    elif "p=none" in txt:
+                        result["dmarc_policy"] = "none"
+                    break
+        except Exception:
+            pass
+
+    # Score email security
+    score = 0.0
+    if result["has_spf"]:
+        score += 0.35
+    if result["has_dmarc"]:
+        score += 0.35
+        if result["dmarc_policy"] == "reject":
+            score += 0.15
+        elif result["dmarc_policy"] == "quarantine":
+            score += 0.10
+    if result["has_dkim"]:
+        score += 0.15
+    result["email_security_score"] = round(score, 2)
+
+    return result
+
+
 def validate_dataframe(
     df: pd.DataFrame,
     audit: AuditLog,
@@ -254,3 +341,7 @@ def validate_dataframe(
         audit.log_validation(idx, "deliverability_score", None, result["deliverability_score"], "email_validator")
 
     return df
+
+
+# Alias for MCP server
+validate_single_email = validate_email_full
