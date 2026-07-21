@@ -1,6 +1,18 @@
 # AI-Ready Data & Enrichment Governance Engine
 
+[![Live Demo](https://img.shields.io/badge/live%20demo-online-brightgreen.svg)](https://ai-data-governance-engine.onrender.com)
+[![Open in Codespaces](https://img.shields.io/badge/Codespaces-run%20in%20browser-24292e.svg?logo=github)](https://codespaces.new/Nikkk2312/ai-data-governance-engine)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 > A pipeline that takes a messy CRM export or lead list and returns a clean, deduplicated, enriched, **AI-ready** dataset — scored on a transparent readiness rubric, with a full audit trail and a human-in-the-loop review queue for every low-confidence decision.
+
+## ▶ Try it now (no setup)
+
+| Option | How | What happens |
+|--------|-----|--------------|
+| **Live demo** | **[ai-data-governance-engine.onrender.com](https://ai-data-governance-engine.onrender.com)** | Open the link, click **Load Sample** — profiles, dedupes, enriches, and scores 200 sample leads live. No database, no secrets. (Free tier sleeps when idle; first hit takes ~50s to wake.) |
+| **Run in browser** | [![Open in Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/Nikkk2312/ai-data-governance-engine) | Boots a dev container, installs deps, auto-starts the web UI on port 8000. |
+| **Run locally (Docker)** | `docker compose up` | Full local stack (app + Postgres + n8n + Ollama). |
 
 **The problem:** Gartner projects ~60% of AI projects will be abandoned because the data isn't AI-ready. 63% of orgs lack the data practices to support AI. Bad data costs GTM teams 10+ hours/week. Yet most tools that solve this cost $50K+/year (RingLead, Openprise, Insycle at scale).
 
