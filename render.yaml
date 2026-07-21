@@ -1,0 +1,14 @@
+# One-click permanent hosting on Render (free tier).
+# The app runs fully in-memory with a built-in "Load Sample" dataset (200 leads),
+# so it works with NO database and NO secrets. Postgres/n8n/Ollama in
+# docker-compose are only for the optional full local stack.
+services:
+  - type: web
+    name: ai-data-governance-engine
+    runtime: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "PYTHONPATH=src uvicorn engine.web.app:app --host 0.0.0.0 --port $PORT"
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11"
