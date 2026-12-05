@@ -1,14 +1,95 @@
-"""AI research agent — autonomous company/contact research."""
+"""Research briefs built from the data passed in. No outside research is done.
+
+Despite the module name, nothing here calls a model or looks anything up. A
+brief re-labels the fields it is given and adds rule-based guesses (seniority,
+department, likely responsibilities, a suggested approach). Every brief is
+marked ``"simulated": True`` and carries a short note saying so.
+"""
 
 from __future__ import annotations
 
+import math
+import uuid
 from datetime import datetime
 
 import pandas as pd
 
+from engine.title_standardization import classify_title, has_keyword
+
+BRIEF_NOTE = (
+    "Built only from the fields passed in. No outside research is done. "
+    "Seniority, department, responsibilities, pain points and the suggested "
+    "approach are rule-based guesses from the job title and company size."
+)
+
+
+def _filled(value) -> bool:
+    """True when a value holds something: not None, not NaN, not blank, not an empty list."""
+    if value is None:
+        return False
+    if isinstance(value, (list, tuple, set, dict)):
+        return len(value) > 0
+    if isinstance(value, float) and math.isnan(value):
+        return False
+    try:
+        if pd.isna(value):
+            return False
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip() != ""
+
+
+def _text(value) -> str:
+    """The value as stripped text, or "" when it is not filled."""
+    if isinstance(value, (list, tuple, set, dict)):
+        return ""
+    return str(value).strip() if _filled(value) else ""
+
+
+def _clean(value):
+    """A value safe to put in a brief: missing becomes None, numpy numbers become plain."""
+    if not _filled(value):
+        return [] if isinstance(value, (list, tuple, set)) else None
+    if hasattr(value, "item") and not isinstance(value, (str, bytes)):
+        try:
+            return value.item()
+        except (AttributeError, ValueError):
+            return value
+    return value
+
+
+def _number(value) -> float | None:
+    """Read a count or an amount. "1,200" and 1200.0 both give 1200.0. Missing gives None."""
+    if not _filled(value) or isinstance(value, (list, tuple, set, dict, bool)):
+        return None
+    try:
+        number = float(str(value).replace(",", "").replace("$", "").strip())
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _first(data: dict, *keys):
+    """The first filled value among the keys, or None."""
+    for key in keys:
+        if _filled(data.get(key)):
+            return data.get(key)
+    return None
+
+
+def _tech_list(tech_stack) -> list[str]:
+    """Technology names as a list. Accepts a list or text split on commas and semicolons."""
+    if not _filled(tech_stack):
+        return []
+    if isinstance(tech_stack, (list, tuple, set)):
+        items = list(tech_stack)
+    else:
+        items = str(tech_stack).replace(";", ",").replace("|", ",").split(",")
+    return [str(t).strip() for t in items if _filled(t)]
+
 
 class AIResearchAgent:
-    """Generates research briefs from available data (no external API needed)."""
+    """Builds briefs from the data it is given (rule based, no external call)."""
 
     def __init__(self):
         self.briefs: dict[str, dict] = {}
@@ -35,17 +116,20 @@ class AIResearchAgent:
         }
 
     def generate_company_brief(self, company_data: dict) -> dict:
-        """Generate a research brief for a company from available data."""
-        brief_id = f"brief_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        """Build a brief for a company from the fields in ``company_data``.
 
-        name = company_data.get("name", company_data.get("company", "Unknown"))
-        domain = company_data.get("domain", company_data.get("website", ""))
-        industry = company_data.get("industry", "Unknown")
-        employees = company_data.get("employees", company_data.get("employee_count", 0))
-        revenue = company_data.get("revenue", company_data.get("annual_revenue", 0))
-        tech_stack = company_data.get("tech_stack", company_data.get("technologies", []))
-        funding = company_data.get("funding", company_data.get("funding_stage", ""))
-        location = company_data.get("location", company_data.get("hq", ""))
+        Nothing is looked up. Missing inputs show as None or "Unknown".
+        """
+        brief_id = f"brief_{uuid.uuid4().hex[:12]}"
+
+        name = _text(_first(company_data, "name", "company")) or "Unknown"
+        domain = _text(_first(company_data, "domain", "website"))
+        industry = _text(company_data.get("industry")) or "Unknown"
+        employees = _number(_first(company_data, "employees", "employee_count"))
+        revenue = _number(_first(company_data, "revenue", "annual_revenue"))
+        tech_stack = _tech_list(_first(company_data, "tech_stack", "technologies"))
+        funding = _text(_first(company_data, "funding", "funding_stage"))
+        location = _text(_first(company_data, "location", "hq"))
 
         # Build brief
         brief = {
@@ -53,17 +137,19 @@ class AIResearchAgent:
             "type": "company",
             "company": name,
             "generated_at": datetime.now().isoformat(),
+            "simulated": True,
+            "note": BRIEF_NOTE,
             "sections": {
                 "company_overview": {
                     "name": name,
                     "domain": domain,
                     "industry": industry,
                     "location": location,
-                    "description": company_data.get("description", ""),
-                    "founded": company_data.get("year_founded", ""),
+                    "description": _text(company_data.get("description")),
+                    "founded": _clean(company_data.get("year_founded")) or "",
                 },
                 "key_metrics": {
-                    "employees": employees,
+                    "employees": int(employees) if employees is not None else None,
                     "employee_range": _employee_range(employees),
                     "revenue": revenue,
                     "revenue_range": _revenue_range(revenue),
@@ -71,14 +157,19 @@ class AIResearchAgent:
                     "growth_signals": _infer_growth(company_data),
                 },
                 "technology_stack": {
-                    "detected_technologies": tech_stack if isinstance(tech_stack, list) else [],
+                    "detected_technologies": tech_stack,
                     "tech_category": _categorize_tech(tech_stack),
                     "implications": _tech_implications(tech_stack),
                 },
                 "recent_signals": _extract_signals(company_data),
+                "competitive_landscape": {
+                    "available": False,
+                    "note": "No competitor data is collected by this module.",
+                },
                 "recommended_approach": _generate_approach(company_data),
             },
             "confidence_score": _compute_brief_confidence(company_data),
+            "confidence_basis": "share of 7 key input fields that are filled",
             "data_completeness": _compute_completeness(company_data),
         }
 
@@ -86,19 +177,30 @@ class AIResearchAgent:
         return brief
 
     def generate_contact_brief(self, contact_data: dict, company_data: dict = None) -> dict:
-        """Generate a research brief for a contact."""
-        brief_id = f"contact_brief_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        """Build a brief for a contact from the fields in ``contact_data``.
 
-        name = contact_data.get("name", f"{contact_data.get('first_name', '')} {contact_data.get('last_name', '')}".strip())
-        title = contact_data.get("title", contact_data.get("job_title", ""))
-        email = contact_data.get("email", "")
-        company = contact_data.get("company", "")
+        Role context comes from fixed rules on the job title. Nothing is looked up.
+        """
+        brief_id = f"contact_brief_{uuid.uuid4().hex[:12]}"
+
+        full = " ".join(p for p in (_text(contact_data.get("first_name")), _text(contact_data.get("last_name"))) if p)
+        name = _text(contact_data.get("name")) or full
+        title = _text(_first(contact_data, "title", "job_title"))
+        email = _text(contact_data.get("email"))
+        company = _text(contact_data.get("company"))
+
+        if company_data:
+            company_context = {key: _clean(value) for key, value in company_data.items()}
+        else:
+            company_context = {"note": "No company data provided"}
 
         brief = {
             "id": brief_id,
             "type": "contact",
             "contact": name,
             "generated_at": datetime.now().isoformat(),
+            "simulated": True,
+            "note": BRIEF_NOTE,
             "sections": {
                 "contact_overview": {
                     "name": name,
@@ -113,17 +215,22 @@ class AIResearchAgent:
                     "likely_pain_points": _infer_pain_points(title),
                     "buying_authority": _infer_buying_authority(title),
                 },
-                "company_context": company_data or {"note": "No company data provided"},
+                "company_context": company_context,
+                "engagement_history": {
+                    "available": False,
+                    "note": "No engagement data is collected by this module.",
+                },
                 "recommended_messaging": _generate_messaging(contact_data, company_data),
             },
             "confidence_score": _compute_brief_confidence(contact_data),
+            "confidence_basis": "share of 7 key input fields that are filled",
         }
 
         self.briefs[brief_id] = brief
         return brief
 
     def generate_batch_briefs(self, df: pd.DataFrame, brief_type: str = "company") -> tuple[pd.DataFrame, dict]:
-        """Generate briefs for all records in a DataFrame."""
+        """Build one brief per row. Each row gets its own brief id."""
         df = df.copy()
         briefs_generated = 0
 
@@ -142,6 +249,8 @@ class AIResearchAgent:
         return df, {
             "briefs_generated": briefs_generated,
             "type": brief_type,
+            "simulated": True,
+            "note": BRIEF_NOTE,
         }
 
     def get_brief(self, brief_id: str) -> dict | None:
@@ -160,26 +269,26 @@ class AIResearchAgent:
         }
 
 
-def _employee_range(count: int) -> str:
-    if not count:
+def _employee_range(count) -> str:
+    count = _number(count)
+    if not count or count < 0:
         return "Unknown"
-    if count < 10:
+    if count <= 10:
         return "1-10"
-    elif count < 50:
+    elif count <= 50:
         return "11-50"
-    elif count < 200:
+    elif count <= 200:
         return "51-200"
-    elif count < 1000:
+    elif count <= 1000:
         return "201-1000"
-    elif count < 5000:
+    elif count <= 5000:
         return "1001-5000"
     return "5000+"
 
 
 def _revenue_range(revenue) -> str:
-    try:
-        rev = float(revenue)
-    except (ValueError, TypeError):
+    rev = _number(revenue)
+    if rev is None or rev < 0:
         return "Unknown"
     if rev < 1_000_000:
         return "<$1M"
@@ -194,25 +303,35 @@ def _revenue_range(revenue) -> str:
     return "$1B+"
 
 
+def _is_yes(value) -> bool:
+    """True for a real yes: True, 1, "true", "yes", "y". Missing and "false" are no."""
+    if not _filled(value):
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "yes", "y", "1")
+    try:
+        return bool(value)
+    except (TypeError, ValueError):
+        return False
+
+
 def _infer_growth(data: dict) -> list[str]:
     signals = []
-    employees = data.get("employees", 0)
-    if employees and int(employees) > 100:
-        signals.append("Established company")
-    funding = data.get("funding_stage", "")
-    if funding and "series" in str(funding).lower():
+    employees = _number(_first(data, "employees", "employee_count"))
+    if employees and employees > 100:
+        signals.append("More than 100 employees")
+    funding = _text(_first(data, "funding_stage", "funding"))
+    if funding and "series" in funding.lower():
         signals.append(f"Funded: {funding}")
-    if data.get("hiring", False):
+    if _is_yes(data.get("hiring")):
         signals.append("Currently hiring")
     return signals
 
 
 def _categorize_tech(tech_stack) -> str:
-    if not tech_stack:
+    tech_lower = [t.lower() for t in _tech_list(tech_stack)]
+    if not tech_lower:
         return "Unknown"
-    if isinstance(tech_stack, str):
-        tech_stack = [tech_stack]
-    tech_lower = [t.lower() for t in tech_stack]
     if any(t in tech_lower for t in ["react", "angular", "vue", "next.js"]):
         return "Modern Web"
     if any(t in tech_lower for t in ["salesforce", "hubspot", "marketo"]):
@@ -223,12 +342,10 @@ def _categorize_tech(tech_stack) -> str:
 
 
 def _tech_implications(tech_stack) -> list[str]:
-    if not tech_stack:
+    tech_lower = [t.lower() for t in _tech_list(tech_stack)]
+    if not tech_lower:
         return ["No technology data available"]
     implications = []
-    if isinstance(tech_stack, str):
-        tech_stack = [tech_stack]
-    tech_lower = [t.lower() for t in tech_stack]
     if "hubspot" in tech_lower:
         implications.append("Uses HubSpot - may have marketing automation maturity")
     if "salesforce" in tech_lower:
@@ -236,26 +353,26 @@ def _tech_implications(tech_stack) -> list[str]:
     if "wordpress" in tech_lower:
         implications.append("WordPress site - may need marketing tech upgrades")
     if not implications:
-        implications.append("Standard technology footprint")
+        implications.append("No rule in this module covers the listed tools")
     return implications
 
 
 def _extract_signals(data: dict) -> list[str]:
     signals = []
-    if data.get("hiring"):
+    if _is_yes(data.get("hiring")):
         signals.append("Currently hiring")
-    if data.get("funding_stage"):
-        signals.append(f"Funding: {data['funding_stage']}")
-    if data.get("recent_news"):
-        signals.append(f"Recent news: {data['recent_news']}")
+    if _filled(data.get("funding_stage")):
+        signals.append(f"Funding: {_text(data.get('funding_stage'))}")
+    if _filled(data.get("recent_news")):
+        signals.append(f"Recent news: {_text(data.get('recent_news'))}")
     if not signals:
-        signals.append("No recent signals detected")
+        signals.append("No signals in the data provided")
     return signals
 
 
 def _generate_approach(data: dict) -> dict:
-    industry = data.get("industry", "").lower()
-    employees = data.get("employees", 0)
+    """A fixed suggestion from company size alone."""
+    employees = _number(_first(data, "employees", "employee_count"))
 
     approach = {
         "timing": "standard",
@@ -263,11 +380,11 @@ def _generate_approach(data: dict) -> dict:
         "angle": "value_proposition",
     }
 
-    if employees and int(employees) > 1000:
+    if employees and employees > 1000:
         approach["timing"] = "enterprise_cycle"
         approach["channel"] = "multi_thread"
         approach["angle"] = "roi_focused"
-    elif employees and int(employees) < 50:
+    elif employees and employees < 50:
         approach["timing"] = "fast_cycle"
         approach["channel"] = "direct"
         approach["angle"] = "quick_wins"
@@ -275,73 +392,60 @@ def _generate_approach(data: dict) -> dict:
     return approach
 
 
-def _infer_seniority(title: str) -> str:
-    lower = title.lower()
-    if any(x in lower for x in ["chief", "ceo", "cfo", "cto", "cmo", "president", "founder"]):
-        return "c_level"
-    if any(x in lower for x in ["vp", "vice president", "svp"]):
-        return "vp"
-    if "director" in lower or "head of" in lower:
-        return "director"
-    if "manager" in lower or "lead" in lower:
-        return "manager"
-    if "senior" in lower or "sr" in lower:
-        return "senior"
+def _infer_seniority(title) -> str:
+    """Seniority from the title, matched on whole words. Blank gives "unknown"."""
+    level = classify_title(_text(title)).get("seniority")
+    if level is None:
+        return "unknown"
+    if level in ("c_level", "vp", "director", "manager", "senior"):
+        return level
     return "individual_contributor"
 
 
-def _infer_department(title: str) -> str:
-    lower = title.lower()
-    if any(x in lower for x in ["sales", "account exec", "sdr", "bdr"]):
-        return "sales"
-    if any(x in lower for x in ["marketing", "growth", "demand"]):
-        return "marketing"
-    if any(x in lower for x in ["engineer", "developer", "software"]):
-        return "engineering"
-    if any(x in lower for x in ["product"]):
-        return "product"
-    if any(x in lower for x in ["finance", "accounting"]):
-        return "finance"
-    return "other"
+def _infer_department(title) -> str:
+    """Department from the title, matched on whole words. Blank or no match gives "other"."""
+    return classify_title(_text(title)).get("department") or "other"
 
 
-def _infer_responsibilities(title: str) -> list[str]:
-    lower = title.lower()
-    if "sales" in lower:
+def _infer_responsibilities(title) -> list[str]:
+    """A fixed list per department keyword. A guess, not a finding."""
+    lower = _text(title).lower()
+    if has_keyword(lower, ["sales"]):
         return ["Revenue targets", "Pipeline management", "Deal closing"]
-    if "marketing" in lower:
+    if has_keyword(lower, ["marketing"]):
         return ["Lead generation", "Brand awareness", "Campaign management"]
-    if "engineer" in lower:
+    if has_keyword(lower, ["engineer", "engineering"]):
         return ["System architecture", "Code development", "Technical decisions"]
-    if "product" in lower:
+    if has_keyword(lower, ["product"]):
         return ["Product roadmap", "Feature prioritization", "User research"]
     return ["Strategic planning", "Team management"]
 
 
-def _infer_pain_points(title: str) -> list[str]:
-    lower = title.lower()
-    if "sales" in lower:
+def _infer_pain_points(title) -> list[str]:
+    """A fixed list per department keyword. A guess, not a finding."""
+    lower = _text(title).lower()
+    if has_keyword(lower, ["sales"]):
         return ["Data quality in CRM", "Lead prioritization", "Time on research"]
-    if "marketing" in lower:
+    if has_keyword(lower, ["marketing"]):
         return ["Lead quality", "Attribution", "Database hygiene"]
-    if "ops" in lower or "operations" in lower:
+    if has_keyword(lower, ["ops", "operations", "revops"]):
         return ["Data silos", "Manual processes", "System integrations"]
     return ["Efficiency", "Data accuracy", "Reporting"]
 
 
-def _infer_buying_authority(title: str) -> str:
-    lower = title.lower()
-    if any(x in lower for x in ["chief", "ceo", "cfo", "president", "founder"]):
+def _infer_buying_authority(title) -> str:
+    seniority = _infer_seniority(title)
+    if seniority == "c_level":
         return "decision_maker"
-    if any(x in lower for x in ["vp", "vice president", "director", "head"]):
+    if seniority in ("vp", "director"):
         return "influencer_budget_holder"
-    if "manager" in lower:
+    if seniority == "manager":
         return "influencer"
     return "end_user"
 
 
 def _generate_messaging(contact: dict, company: dict) -> dict:
-    title = contact.get("title", contact.get("job_title", ""))
+    title = _first(contact, "title", "job_title")
     seniority = _infer_seniority(title)
 
     if seniority in ["c_level", "vp"]:
@@ -367,15 +471,15 @@ def _generate_messaging(contact: dict, company: dict) -> dict:
 
 
 def _compute_brief_confidence(data: dict) -> float:
-    """Compute confidence based on data completeness."""
+    """Share of 7 key input fields that are filled. It says nothing about accuracy."""
     key_fields = ["name", "company", "domain", "industry", "employees", "title", "email"]
-    filled = sum(1 for f in key_fields if data.get(f))
+    filled = sum(1 for f in key_fields if _filled(data.get(f)))
     return round(filled / len(key_fields), 2)
 
 
 def _compute_completeness(data: dict) -> dict:
     total = len(data)
-    filled = sum(1 for v in data.values() if v and str(v).strip())
+    filled = sum(1 for v in data.values() if _filled(v))
     return {
         "total_fields": total,
         "filled_fields": filled,

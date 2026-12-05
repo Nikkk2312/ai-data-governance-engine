@@ -1,10 +1,17 @@
-"""Schema drift detection — alert on added/removed/changed columns between snapshots."""
+"""Schema drift detection: report added, removed and changed columns between two snapshots."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
 import pandas as pd
+
+
+def _unique_count(series: pd.Series) -> int:
+    try:
+        return int(series.nunique())
+    except TypeError:  # cells that cannot be hashed, such as lists
+        return int(series.dropna().map(str).nunique())
 
 
 class SchemaSnapshot:
@@ -15,12 +22,17 @@ class SchemaSnapshot:
         self.captured_at = datetime.now().isoformat()
         self.row_count = len(df)
         self.columns = {}
-        for col in df.columns:
+        for position, col in enumerate(df.columns):
+            if col in self.columns:
+                continue  # repeated column name: the first one is kept
+            series = df.iloc[:, position]
+            filled = series.dropna()
             self.columns[col] = {
-                "dtype": str(df[col].dtype),
-                "null_rate": round(float(df[col].isna().mean()), 4),
-                "unique_count": int(df[col].nunique()),
-                "sample": str(df[col].dropna().iloc[0]) if df[col].notna().any() else None,
+                "dtype": str(series.dtype),
+                # 0.0 for a column with no rows: there is nothing missing, and NaN is not valid JSON
+                "null_rate": round(float(series.isna().sum()) / len(series), 4) if len(series) else 0.0,
+                "unique_count": _unique_count(series),
+                "sample": str(filled.iloc[0]) if len(filled) else None,
             }
 
     def to_dict(self) -> dict:
@@ -46,12 +58,23 @@ class DriftDetector:
         return snapshot
 
     def detect_drift(self, current_df: pd.DataFrame,
-                     baseline: SchemaSnapshot = None) -> dict:
-        """Detect schema drift between current DataFrame and baseline snapshot."""
+                     baseline: SchemaSnapshot = None, label: str = None) -> dict:
+        """Detect schema drift between current DataFrame and a baseline snapshot.
+
+        The baseline is, in this order: the snapshot passed in, the newest
+        captured snapshot with the given ``label``, or the newest captured
+        snapshot.
+        """
         if baseline is None:
             if not self.snapshots:
                 return {"status": "no_baseline", "message": "No baseline snapshot available"}
-            baseline = self.snapshots[0]
+            if label is not None:
+                labelled = [s for s in self.snapshots if s.label == label]
+                if not labelled:
+                    return {"status": "no_baseline", "message": f"No snapshot with the label {label!r}"}
+                baseline = labelled[-1]
+            else:
+                baseline = self.snapshots[-1]
 
         current = SchemaSnapshot(current_df, "current")
         return self._compare(baseline, current)
@@ -65,12 +88,9 @@ class DriftDetector:
 
     def _compare(self, before: SchemaSnapshot, after: SchemaSnapshot) -> dict:
         """Compare two snapshots and report differences."""
-        before_cols = set(before.columns.keys())
-        after_cols = set(after.columns.keys())
-
-        added = after_cols - before_cols
-        removed = before_cols - after_cols
-        shared = before_cols & after_cols
+        added = [col for col in after.columns if col not in before.columns]
+        removed = [col for col in before.columns if col not in after.columns]
+        shared = [col for col in before.columns if col in after.columns]
 
         type_changes = []
         null_rate_changes = []
@@ -124,19 +144,19 @@ class DriftDetector:
                     "severity": "high" if ratio < 0.3 or ratio > 3.0 else "medium",
                 }
 
-        has_drift = bool(added or removed or type_changes or
-                         null_rate_changes or volume_change)
-
+        # Every kind of change listed below counts, so has_drift and total_issues always agree.
         total_issues = (len(added) + len(removed) + len(type_changes) +
-                        len(null_rate_changes) + len(cardinality_changes))
+                        len(null_rate_changes) + len(cardinality_changes) +
+                        (1 if volume_change else 0))
+        has_drift = total_issues > 0
 
         return {
             "has_drift": has_drift,
             "severity": "high" if (removed or type_changes or volume_change) else
-                       "medium" if (added or null_rate_changes) else "low",
+                       "medium" if (added or null_rate_changes or cardinality_changes) else "low",
             "total_issues": total_issues,
-            "columns_added": sorted(list(added)),
-            "columns_removed": sorted(list(removed)),
+            "columns_added": sorted(added, key=str),
+            "columns_removed": sorted(removed, key=str),
             "type_changes": type_changes,
             "null_rate_changes": null_rate_changes,
             "cardinality_changes": cardinality_changes,

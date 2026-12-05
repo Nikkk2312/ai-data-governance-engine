@@ -1,61 +1,101 @@
-"""Data health command center — centralized dashboard for all data quality issues."""
+"""Data health scan: one report over nine checks in six groups.
+
+Groups and checks:
+- completeness: share of filled cells, columns with many blanks
+- validity: email format, phone length (filled cells only)
+- consistency: values that differ only by letter case
+- uniqueness: repeated emails, fully repeated rows
+- freshness: age of the newest date in each date column
+- formatting: stray spaces at the ends, double spaces
+
+A group that has nothing to check (no email or phone column, no date column)
+gets no score: it shows as None, is listed under ``dimensions_not_measured``
+and is left out of the overall score. No filler value is used.
+"""
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 import pandas as pd
-import numpy as np
+
+from engine import columns as cols
+
+CHECKS = {
+    "completeness": ["cell_fill_rate", "column_missing_rate"],
+    "validity": ["email_format", "phone_length"],
+    "consistency": ["letter_case_variants"],
+    "uniqueness": ["duplicate_emails", "duplicate_rows"],
+    "freshness": ["newest_date_age"],
+    "formatting": ["outer_whitespace", "double_spaces"],
+}
+
+WEIGHTS = {"completeness": 0.25, "validity": 0.20, "consistency": 0.20,
+           "uniqueness": 0.15, "freshness": 0.10, "formatting": 0.10}
+
+_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_DATE_WORDS = {"date", "created", "updated", "modified", "timestamp", "datetime"}
+
+
+def _phone_digits(value) -> str:
+    """Digits of a phone cell. A number read as a float ("4155550101.0") loses the ".0"."""
+    raw = cols.text(value)
+    if re.fullmatch(r"\+?\d+\.0", raw):
+        raw = raw[:-2]
+    return re.sub(r"\D", "", raw)
+
+
+def _is_date_column(name, series: pd.Series) -> bool:
+    """True for a column that holds dates: a datetime column, or text with a date-like name.
+
+    Names are matched on whole words, so "days_since_update" is not a date.
+    Number and yes/no columns are never read as dates.
+    """
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return True
+    if pd.api.types.is_numeric_dtype(series) or pd.api.types.is_bool_dtype(series):
+        return False
+    lower = str(name).lower()
+    words = set(re.findall(r"[a-z]+", lower))
+    return bool(words & _DATE_WORDS) or lower.endswith("_at") or lower.endswith("_on")
 
 
 class DataHealthCenter:
-    """Centralized data quality command center with automated scanning."""
+    """Runs the health scan and keeps the history of results."""
 
     def __init__(self):
         self.scan_history: list[dict] = []
         self.issue_registry: list[dict] = []
-        self.health_scores: dict[str, float] = {}
+        self.health_scores: dict[str, float | None] = {}
 
     def full_scan(self, df: pd.DataFrame) -> dict:
-        """Run comprehensive data health scan (30+ checks)."""
+        """Run the data health scan: nine checks in six groups (see module docstring).
+
+        ``dimension_scores`` holds 0 to 100 per group, or None when the group
+        had nothing to check. The overall score is the weighted mean of the
+        groups that were measured.
+        """
         df = df.copy()
         issues = []
         scores = {}
 
-        # 1. Completeness checks
-        completeness = self._check_completeness(df)
-        issues.extend(completeness["issues"])
-        scores["completeness"] = completeness["score"]
+        for name, check in (
+            ("completeness", self._check_completeness),
+            ("validity", self._check_validity),
+            ("consistency", self._check_consistency),
+            ("uniqueness", self._check_uniqueness),
+            ("freshness", self._check_freshness),
+            ("formatting", self._check_formatting),
+        ):
+            result = check(df)
+            issues.extend(result["issues"])
+            scores[name] = result["score"]
 
-        # 2. Validity checks
-        validity = self._check_validity(df)
-        issues.extend(validity["issues"])
-        scores["validity"] = validity["score"]
-
-        # 3. Consistency checks
-        consistency = self._check_consistency(df)
-        issues.extend(consistency["issues"])
-        scores["consistency"] = consistency["score"]
-
-        # 4. Uniqueness checks
-        uniqueness = self._check_uniqueness(df)
-        issues.extend(uniqueness["issues"])
-        scores["uniqueness"] = uniqueness["score"]
-
-        # 5. Freshness checks
-        freshness = self._check_freshness(df)
-        issues.extend(freshness["issues"])
-        scores["freshness"] = freshness["score"]
-
-        # 6. Format checks
-        formatting = self._check_formatting(df)
-        issues.extend(formatting["issues"])
-        scores["formatting"] = formatting["score"]
-
-        # Overall health score (weighted average)
-        weights = {"completeness": 0.25, "validity": 0.20, "consistency": 0.20,
-                   "uniqueness": 0.15, "freshness": 0.10, "formatting": 0.10}
-        overall = sum(scores[k] * weights[k] for k in weights) / sum(weights.values())
+        # Overall health score: weighted mean of the groups that were measured
+        measured = {k: v for k, v in scores.items() if v is not None}
+        weight_sum = sum(WEIGHTS[k] for k in measured)
+        overall = sum(measured[k] * WEIGHTS[k] for k in measured) / weight_sum if weight_sum > 0 else 0.0
 
         # Severity distribution
         severity_counts = {"critical": 0, "warning": 0, "info": 0}
@@ -66,6 +106,8 @@ class DataHealthCenter:
             "overall_health_score": round(overall, 1),
             "health_grade": self._score_to_grade(overall),
             "dimension_scores": scores,
+            "dimensions_not_measured": [k for k, v in scores.items() if v is None],
+            "checks_run": {k: v for k, v in CHECKS.items() if scores.get(k) is not None},
             "total_issues": len(issues),
             "severity_distribution": severity_counts,
             "issues": issues,
@@ -113,23 +155,17 @@ class DataHealthCenter:
         """Check data completeness."""
         issues = []
         total_cells = df.size
-        null_cells = df.isnull().sum().sum()
+        null_cells = int(df.isnull().sum().sum())
         completeness_pct = (1 - null_cells / total_cells) * 100 if total_cells > 0 else 0
 
         for col in df.columns:
-            null_pct = df[col].isnull().mean() * 100
-            if null_pct > 50:
+            if len(df) == 0:
+                break
+            null_pct = float(df[col].isnull().mean()) * 100
+            if null_pct > 20:
                 issues.append({
                     "dimension": "completeness",
-                    "severity": "critical",
-                    "column": col,
-                    "message": f"{col}: {null_pct:.0f}% missing values",
-                    "affected_records": int(df[col].isnull().sum()),
-                })
-            elif null_pct > 20:
-                issues.append({
-                    "dimension": "completeness",
-                    "severity": "warning",
+                    "severity": "critical" if null_pct > 50 else "warning",
                     "column": col,
                     "message": f"{col}: {null_pct:.0f}% missing values",
                     "affected_records": int(df[col].isnull().sum()),
@@ -138,49 +174,51 @@ class DataHealthCenter:
         return {"score": round(completeness_pct, 1), "issues": issues}
 
     def _check_validity(self, df: pd.DataFrame) -> dict:
-        """Check data validity (formats, patterns)."""
+        """Check the format of filled email and phone cells.
+
+        Only raw email and phone columns are checked, never engine columns
+        such as "email_category". Blank cells are a completeness matter and
+        do not count for or against validity.
+        """
         issues = []
         valid_count = 0
         total_checks = 0
 
-        for col in df.columns:
-            col_lower = col.lower()
+        for col in cols.email_columns(df):
+            filled = df[col][df[col].map(cols.is_filled)]
+            valid = filled.map(lambda x: bool(_EMAIL_PATTERN.match(cols.text(x))))
+            invalid_count = int((~valid).sum()) if len(valid) else 0
+            total_checks += len(filled)
+            valid_count += len(filled) - invalid_count
+            if invalid_count > 0:
+                issues.append({
+                    "dimension": "validity",
+                    "severity": "critical" if invalid_count > len(df) * 0.1 else "warning",
+                    "column": col,
+                    "message": f"{col}: {invalid_count} invalid email formats",
+                    "affected_records": invalid_count,
+                })
 
-            # Email validation
-            if "email" in col_lower:
-                total_checks += len(df)
-                import re
-                valid = df[col].apply(
-                    lambda x: bool(re.match(r'^[^@]+@[^@]+\.[^@]+$', str(x))) if pd.notna(x) else True
-                )
-                invalid_count = (~valid).sum()
-                valid_count += valid.sum()
-                if invalid_count > 0:
-                    issues.append({
-                        "dimension": "validity",
-                        "severity": "critical" if invalid_count > len(df) * 0.1 else "warning",
-                        "column": col,
-                        "message": f"{col}: {invalid_count} invalid email formats",
-                        "affected_records": int(invalid_count),
-                    })
+        for col in cols.phone_columns(df):
+            filled = df[col][df[col].map(cols.is_filled)]
+            short_count = int(filled.map(lambda x: len(_phone_digits(x)) < 7).sum()) if len(filled) else 0
+            total_checks += len(filled)
+            valid_count += len(filled) - short_count
+            if short_count > 0:
+                issues.append({
+                    "dimension": "validity",
+                    "severity": "warning",
+                    "column": col,
+                    "message": f"{col}: {short_count} phone numbers too short",
+                    "affected_records": short_count,
+                })
 
-            # Phone validation
-            elif any(x in col_lower for x in ["phone", "mobile", "tel"]):
-                total_checks += len(df)
-                non_null = df[col].dropna()
-                short = non_null[non_null.astype(str).str.len() < 7]
-                valid_count += len(non_null) - len(short)
-                if len(short) > 0:
-                    issues.append({
-                        "dimension": "validity",
-                        "severity": "warning",
-                        "column": col,
-                        "message": f"{col}: {len(short)} phone numbers too short",
-                        "affected_records": len(short),
-                    })
+        if total_checks == 0:
+            return {"score": None, "issues": issues}
+        return {"score": round(min(valid_count / total_checks * 100, 100), 1), "issues": issues}
 
-        score = (valid_count / max(total_checks, 1)) * 100 if total_checks > 0 else 95
-        return {"score": round(min(score, 100), 1), "issues": issues}
+    def _text_columns(self, df: pd.DataFrame) -> list:
+        return [c for c in df.columns if cols.is_text_column(df[c])]
 
     def _check_consistency(self, df: pd.DataFrame) -> dict:
         """Check data consistency across fields."""
@@ -188,28 +226,24 @@ class DataHealthCenter:
         consistency_score = 100.0
 
         # Check for mixed case in categorical columns
-        for col in df.select_dtypes(include=["object"]).columns:
+        for col in self._text_columns(df):
             non_null = df[col].dropna()
             if len(non_null) == 0:
                 continue
-            # Ensure all values are strings
-            try:
-                str_vals = non_null.astype(str)
-                unique_vals = str_vals.nunique()
-                if 2 <= unique_vals <= 50:
-                    lower_unique = str_vals.str.lower().nunique()
-                    if lower_unique < unique_vals:
-                        duplicates = unique_vals - lower_unique
-                        issues.append({
-                            "dimension": "consistency",
-                            "severity": "warning",
-                            "column": col,
-                            "message": f"{col}: {duplicates} case-inconsistent values",
-                            "affected_records": duplicates,
-                        })
-                        consistency_score -= 5
-            except (AttributeError, TypeError):
-                continue
+            str_vals = non_null.map(str)
+            unique_vals = int(str_vals.nunique())
+            if 2 <= unique_vals <= 50:
+                lower_unique = int(str_vals.str.lower().nunique())
+                if lower_unique < unique_vals:
+                    duplicates = unique_vals - lower_unique
+                    issues.append({
+                        "dimension": "consistency",
+                        "severity": "warning",
+                        "column": col,
+                        "message": f"{col}: {duplicates} case-inconsistent values",
+                        "affected_records": duplicates,
+                    })
+                    consistency_score -= 5
 
         return {"score": round(max(consistency_score, 0), 1), "issues": issues}
 
@@ -218,59 +252,66 @@ class DataHealthCenter:
         issues = []
         uniqueness_score = 100.0
 
-        # Check email uniqueness
-        for col in df.columns:
-            if "email" in col.lower():
-                non_null = df[col].dropna()
-                dupes = non_null.duplicated().sum()
-                if dupes > 0:
-                    issues.append({
-                        "dimension": "uniqueness",
-                        "severity": "critical",
-                        "column": col,
-                        "message": f"{col}: {dupes} duplicate values",
-                        "affected_records": int(dupes),
-                    })
-                    uniqueness_score -= min(dupes / len(df) * 100, 50)
+        # Check email uniqueness on raw email columns (case and spaces ignored)
+        for col in cols.email_columns(df):
+            filled = df[col][df[col].map(cols.is_filled)].map(lambda x: cols.text(x).lower())
+            dupes = int(filled.duplicated().sum())
+            if dupes > 0:
+                issues.append({
+                    "dimension": "uniqueness",
+                    "severity": "critical",
+                    "column": col,
+                    "message": f"{col}: {dupes} duplicate values",
+                    "affected_records": dupes,
+                })
+                uniqueness_score -= min(dupes / len(df) * 100, 50)
 
         # Overall row duplicates
-        row_dupes = df.duplicated().sum()
+        row_dupes = int(df.duplicated().sum())
         if row_dupes > 0:
             issues.append({
                 "dimension": "uniqueness",
                 "severity": "warning",
                 "column": "_all_",
                 "message": f"{row_dupes} fully duplicate rows",
-                "affected_records": int(row_dupes),
+                "affected_records": row_dupes,
             })
             uniqueness_score -= 10
 
         return {"score": round(max(uniqueness_score, 0), 1), "issues": issues}
 
     def _check_freshness(self, df: pd.DataFrame) -> dict:
-        """Check data freshness via date columns."""
+        """Check how old the newest value of each date column is.
+
+        Starts at 100 and loses 20 for each date column whose newest value is
+        more than a year old. With no readable date column the score is None.
+        Dates with a timezone are read correctly.
+        """
         issues = []
-        freshness_score = 90.0  # Default: assume reasonably fresh
+        freshness_score = 100.0
+        measured = False
+        now = pd.Timestamp.now(tz="UTC").tz_localize(None)
 
         for col in df.columns:
-            if any(x in col.lower() for x in ["date", "created", "updated", "modified"]):
-                try:
-                    dates = pd.to_datetime(df[col], errors="coerce")
-                    if dates.notna().sum() > 0:
-                        max_date = dates.max()
-                        days_old = (pd.Timestamp.now() - max_date).days
-                        if days_old > 365:
-                            issues.append({
-                                "dimension": "freshness",
-                                "severity": "warning",
-                                "column": col,
-                                "message": f"{col}: most recent record is {days_old} days old",
-                                "affected_records": 0,
-                            })
-                            freshness_score -= 20
-                except Exception:
-                    pass
+            if cols.is_derived(col) or not _is_date_column(col, df[col]):
+                continue
+            dates = cols.parse_dates(df[col]).dropna()
+            if len(dates) == 0:
+                continue
+            measured = True
+            days_old = int((now - dates.max()).days)
+            if days_old > 365:
+                issues.append({
+                    "dimension": "freshness",
+                    "severity": "warning",
+                    "column": col,
+                    "message": f"{col}: most recent record is {days_old} days old",
+                    "affected_records": 0,
+                })
+                freshness_score -= 20
 
+        if not measured:
+            return {"score": None, "issues": issues}
         return {"score": round(max(freshness_score, 0), 1), "issues": issues}
 
     def _check_formatting(self, df: pd.DataFrame) -> dict:
@@ -278,39 +319,35 @@ class DataHealthCenter:
         issues = []
         formatting_score = 100.0
 
-        for col in df.select_dtypes(include=["object"]).columns:
+        for col in self._text_columns(df):
             non_null = df[col].dropna()
             if len(non_null) == 0:
                 continue
+            str_vals = non_null.map(str)
 
-            try:
-                str_vals = non_null.astype(str)
+            # Leading/trailing whitespace
+            whitespace = int((str_vals != str_vals.str.strip()).sum())
+            if whitespace > 0:
+                issues.append({
+                    "dimension": "formatting",
+                    "severity": "info",
+                    "column": col,
+                    "message": f"{col}: {whitespace} values with extra whitespace",
+                    "affected_records": whitespace,
+                })
+                formatting_score -= 3
 
-                # Leading/trailing whitespace
-                whitespace = str_vals[str_vals != str_vals.str.strip()]
-                if len(whitespace) > 0:
-                    issues.append({
-                        "dimension": "formatting",
-                        "severity": "info",
-                        "column": col,
-                        "message": f"{col}: {len(whitespace)} values with extra whitespace",
-                        "affected_records": len(whitespace),
-                    })
-                    formatting_score -= 3
-
-                # Double spaces
-                double_space = str_vals[str_vals.str.contains(r'  ', na=False)]
-                if len(double_space) > 0:
-                    issues.append({
-                        "dimension": "formatting",
-                        "severity": "info",
-                        "column": col,
-                        "message": f"{col}: {len(double_space)} values with double spaces",
-                        "affected_records": len(double_space),
-                    })
-                    formatting_score -= 2
-            except (AttributeError, TypeError):
-                continue
+            # Double spaces
+            double_space = int(str_vals.str.contains("  ", regex=False).sum())
+            if double_space > 0:
+                issues.append({
+                    "dimension": "formatting",
+                    "severity": "info",
+                    "column": col,
+                    "message": f"{col}: {double_space} values with double spaces",
+                    "affected_records": double_space,
+                })
+                formatting_score -= 2
 
         return {"score": round(max(formatting_score, 0), 1), "issues": issues}
 
@@ -326,17 +363,23 @@ class DataHealthCenter:
         return "F"
 
     def _generate_recommendations(self, issues: list, scores: dict) -> list[str]:
+        def below(name: str, limit: float) -> bool:
+            value = scores.get(name)
+            return value is not None and value < limit
+
         recs = []
-        if scores.get("completeness", 100) < 80:
+        if below("completeness", 80):
             recs.append("Run data enrichment to fill missing fields")
-        if scores.get("uniqueness", 100) < 90:
+        if below("uniqueness", 90):
             recs.append("Run deduplication to merge duplicate records")
-        if scores.get("validity", 100) < 90:
+        if below("validity", 90):
             recs.append("Run validation rules and fix invalid formats")
-        if scores.get("consistency", 100) < 85:
+        if below("consistency", 85):
             recs.append("Apply standardization templates for consistent formatting")
-        if scores.get("formatting", 100) < 90:
+        if below("formatting", 90):
             recs.append("Run import cleanser to fix whitespace and formatting")
+        if below("freshness", 90):
+            recs.append("Refresh stale records: the newest dates are more than a year old")
         if not recs:
-            recs.append("Data quality is healthy. Continue monitoring.")
+            recs.append("No problem found by the checks that ran. Continue monitoring.")
         return recs

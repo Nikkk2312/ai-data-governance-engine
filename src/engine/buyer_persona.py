@@ -1,8 +1,18 @@
-"""Buyer persona classification — categorize contacts into persona types."""
+"""Buyer persona classification: sort contacts into persona types by job title.
+
+Rule based. Title and department keywords are matched as whole words, so "cto"
+never matches "Director" and "it" never matches "Recruiting". When no
+department or seniority is passed in, both are read from the title itself.
+"""
 
 from __future__ import annotations
 
+import re
+
 import pandas as pd
+
+from engine.columns import seniority_key, text, title_column
+from engine.title_standardization import CLEVEL_MAP, classify_title, has_keyword
 
 
 # Default persona definitions
@@ -68,6 +78,7 @@ DEFAULT_PERSONAS = {
                    "representative", "executive"],
         "departments": [],
         "seniority_min": "junior",
+        "seniority_max": "senior",
         "buying_role": "end_user",
         "messaging_focus": "ease_of_use",
     },
@@ -75,13 +86,50 @@ DEFAULT_PERSONAS = {
 
 SENIORITY_ORDER = ["intern", "junior", "mid", "senior", "manager", "director", "vp", "c_level"]
 
+# "chief executive officer" -> "ceo", longest names first so the right one wins
+_LONG_TO_SHORT = sorted(((full.lower(), short) for short, full in CLEVEL_MAP.items()),
+                        key=lambda pair: -len(pair[0]))
+_FILLER_WORDS = {"of", "the", "and", "for"}
+
+
+def _shorten_title(title: str) -> str:
+    """Lower-case title with long forms shortened ("Chief Executive Officer" reads "ceo")."""
+    lower = re.sub(r"\s+", " ", title.lower().replace(".", "")).strip()
+    lower = lower.replace("vice president", "vp").replace("vice-president", "vp")
+    for full, short in _LONG_TO_SHORT:
+        lower = lower.replace(full, short)
+    return lower
+
+
+def _title_matches(short_title: str, words: set[str], phrase: str) -> bool:
+    """True when the phrase, or every word of it, is in the title as whole words.
+
+    "director marketing" matches "Director of Marketing" and "Marketing Director".
+    """
+    if has_keyword(short_title, [phrase]):
+        return True
+    needed = [w for w in phrase.split() if w not in _FILLER_WORDS]
+    return len(needed) > 1 and all(w in words for w in needed)
+
 
 def classify_persona(title: str, department: str = "", seniority: str = "") -> dict:
-    """Classify a contact into a buyer persona."""
+    """Classify a contact into a buyer persona.
+
+    Scoring per persona: 0.6 for a title match, 0.25 for a department match
+    and 0.15 when the seniority is at or above the persona's minimum. A blank
+    title gives "unknown".
+    """
+    title = text(title)
     if not title:
         return {"persona": "unknown", "persona_name": "Unknown", "confidence": 0.0, "buying_role": "unknown", "messaging_focus": "general"}
 
-    lower_title = title.lower()
+    short_title = _shorten_title(title)
+    words = set(re.findall(r"[a-z0-9]+", short_title))
+
+    # Fill in what the caller did not give from the title itself
+    read = classify_title(title)
+    department = text(department) or (read.get("department") or "")
+    seniority = seniority_key(seniority) or seniority_key(read.get("seniority")) or ""
 
     # Try each persona
     best_match = None
@@ -90,18 +138,18 @@ def classify_persona(title: str, department: str = "", seniority: str = "") -> d
     for persona_id, persona in DEFAULT_PERSONAS.items():
         score = 0.0
 
+        # A manager or above is never an individual contributor ("Executive Director")
+        max_sen = persona.get("seniority_max")
+        if max_sen and seniority in SENIORITY_ORDER and not _seniority_meets(max_sen, seniority):
+            continue
+
         # Title match
-        for ptitle in persona["titles"]:
-            if ptitle in lower_title:
-                score += 0.6
-                break
+        if any(_title_matches(short_title, words, ptitle) for ptitle in persona["titles"]):
+            score += 0.6
 
         # Department match
-        if department:
-            for pdept in persona["departments"]:
-                if pdept in department.lower():
-                    score += 0.25
-                    break
+        if department and has_keyword(department, persona["departments"]):
+            score += 0.25
 
         # Seniority match
         if seniority:
@@ -132,37 +180,38 @@ def classify_persona(title: str, department: str = "", seniority: str = "") -> d
     }
 
 
+def _named_column(df: pd.DataFrame, names: list[str]) -> str | None:
+    """The first column whose lower-case name is in ``names`` (in that order)."""
+    by_name = {str(c).lower(): c for c in reversed(list(df.columns))}
+    for name in names:
+        if name in by_name:
+            return by_name[name]
+    return None
+
+
 def classify_personas_in_df(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Classify buyer personas for all records."""
+    """Classify buyer personas for all records.
+
+    In the report "total_classified" counts the records that matched a
+    named persona. Records with a blank title ("unknown") or a title that
+    fits no persona ("other") are not counted.
+    """
     df = df.copy()
 
-    title_col = None
-    for col in df.columns:
-        if any(x in col.lower() for x in ["title", "job_title", "jobtitle", "position"]):
-            title_col = col
-            break
-
+    title_col = title_column(df)
     if not title_col:
         return df, {"error": "No title column found"}
 
-    dept_col = None
-    for col in df.columns:
-        if "department" in col.lower() or "title_department" in col.lower():
-            dept_col = col
-            break
-
-    sen_col = None
-    for col in df.columns:
-        if "seniority" in col.lower() or "title_seniority" in col.lower():
-            sen_col = col
-            break
+    dept_col = _named_column(df, ["title_department", "department", "dept", "job_function"])
+    sen_col = _named_column(df, ["title_seniority", "seniority", "seniority_level"])
 
     results = []
-    for _, row in df.iterrows():
-        title = str(row.get(title_col, "")) if pd.notna(row.get(title_col)) else ""
-        dept = str(row.get(dept_col, "")) if dept_col and pd.notna(row.get(dept_col)) else ""
-        sen = str(row.get(sen_col, "")) if sen_col and pd.notna(row.get(sen_col)) else ""
-        results.append(classify_persona(title, dept, sen))
+    for title, dept, sen in zip(
+        df[title_col],
+        df[dept_col] if dept_col else [""] * len(df),
+        df[sen_col] if sen_col else [""] * len(df),
+    ):
+        results.append(classify_persona(text(title), text(dept), text(sen)))
 
     df["buyer_persona"] = [r["persona"] for r in results]
     df["persona_name"] = [r["persona_name"] for r in results]
@@ -174,6 +223,7 @@ def classify_personas_in_df(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
 
     return df, {
         "records_processed": len(df),
+        "total_classified": sum(1 for r in results if r["persona"] not in ("unknown", "other")),
         "persona_distribution": persona_dist,
         "buying_role_distribution": role_dist,
         "decision_makers": role_dist.get("decision_maker", 0),

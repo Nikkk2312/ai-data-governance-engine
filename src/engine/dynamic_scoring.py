@@ -1,10 +1,78 @@
-"""Dynamic re-scoring — scores update in real-time as data changes."""
+"""Scoring profiles that are recomputed on request as the data changes.
+
+A profile is a weighted list of criteria. Each criterion turns one column into
+a value from 0 to 1. A missing or unreadable cell scores 0 for that criterion
+and never turns the whole row into NaN. A criterion whose column is not in the
+data is skipped and listed in ``ScoringProfile.last_skipped``.
+"""
 
 from __future__ import annotations
 
+import math
+import re
 from datetime import datetime
 
 import pandas as pd
+
+from engine import columns as cols
+from engine.title_standardization import CLEVEL_MAP, has_keyword
+
+# Short field names used by the default profiles, and the column names they may point at.
+_ALIASES = {
+    "employee": ("employees", "employee_count", "employeecount", "num_employees",
+                 "number_of_employees", "no_of_employees", "headcount", "company_size"),
+    "revenue": ("revenue", "annual_revenue", "annualrevenue", "arr"),
+    "industry": ("industry", "sector", "vertical"),
+    "linkedin": ("linkedin", "linkedin_url", "linkedin_profile", "linkedin_profile_url"),
+    "score": ("score", "lead_score"),
+}
+_ALIASES["employees"] = _ALIASES["employee"]
+
+# "chief executive officer" -> "ceo", longest names first
+_LONG_TO_SHORT = sorted(((full.lower(), short) for short, full in CLEVEL_MAP.items()),
+                        key=lambda pair: -len(pair[0]))
+
+
+def _key(name) -> str:
+    return str(name).strip().lower().replace(" ", "_").replace("-", "_")
+
+
+def _to_number(value) -> float:
+    """Read a number from a cell. "1,200", "$5,000" and "51-200" (midpoint) are understood."""
+    if not cols.is_filled(value) or isinstance(value, bool):
+        return float("nan")
+    if isinstance(value, (int, float)):
+        return float(value)
+    raw = str(value).replace(",", "").replace("$", "").strip().rstrip("+")
+    try:
+        number = float(raw)
+        return number if math.isfinite(number) else float("nan")
+    except ValueError:
+        pass
+    band = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)", raw)
+    if band:
+        return (float(band.group(1)) + float(band.group(2))) / 2
+    return float("nan")
+
+
+def _category_score(value, value_scores: dict) -> float:
+    """Score of a text cell against a keyword table.
+
+    An exact match wins. Otherwise every key that appears in the cell as a
+    whole word counts and the best one is used, so "VP of Sales" matches "vp"
+    and "Chief Executive Officer" matches "ceo", while "Coordinator" does not
+    match "coo".
+    """
+    if not cols.is_filled(value):
+        return 0.0
+    cell = re.sub(r"\s+", " ", str(value).lower().strip())
+    if cell in value_scores:
+        return float(value_scores[cell])
+    short = cell.replace("vice president", "vp")
+    for full, abbreviation in _LONG_TO_SHORT:
+        short = short.replace(full, abbreviation)
+    hits = [float(score) for key, score in value_scores.items() if has_keyword(short, [str(key)])]
+    return max(hits) if hits else 0.0
 
 
 class ScoringProfile:
@@ -17,12 +85,18 @@ class ScoringProfile:
         self.created_at = datetime.now().isoformat()
         self.last_run: str | None = None
         self.run_count = 0
+        self.last_skipped: list[str] = []
 
     def add_criterion(self, field: str, weight: float, scoring_type: str = "linear",
                       params: dict = None):
         """Add a scoring criterion.
 
-        scoring_type: linear, threshold, categorical, completeness, recency
+        scoring_type: linear, inverse, threshold, categorical, completeness
+
+        linear and inverse take optional params "min" and "max" (a fixed
+        scale, so a record scores the same whatever else is in the batch) and
+        "scale": "log". Without them the scale is the lowest and highest value
+        of the batch being scored.
         """
         self.criteria.append({
             "field": field,
@@ -32,9 +106,10 @@ class ScoringProfile:
         })
 
     def score(self, df: pd.DataFrame) -> pd.Series:
-        """Score all records using this profile."""
+        """Score all records using this profile (0 to 100, never NaN)."""
         scores = pd.Series(0.0, index=df.index)
         total_weight = sum(c["weight"] for c in self.criteria)
+        skipped = []
 
         for criterion in self.criteria:
             field = criterion["field"]
@@ -45,59 +120,98 @@ class ScoringProfile:
             # Find matching column
             col = self._find_col(df, field)
             if not col:
+                skipped.append(field)
                 continue
 
-            field_score = self._score_field(df[col], scoring_type, params)
-            scores += field_score * (weight / total_weight) if total_weight > 0 else 0
+            field_score = self._score_field(df[col], scoring_type, params).fillna(0.0)
+            if total_weight > 0:
+                scores += field_score.astype(float) * (weight / total_weight)
 
+        self.last_skipped = skipped
         self.last_run = datetime.now().isoformat()
         self.run_count += 1
         return (scores * 100).clip(0, 100).round(1)
 
+    def _scaled(self, series: pd.Series, params: dict) -> pd.Series:
+        """Numbers of a column placed on a 0 to 1 scale. Unreadable cells score 0."""
+        numeric = series.map(_to_number).astype(float)
+        low, high = params.get("min"), params.get("max")
+        low = float(numeric.min()) if low is None else float(low)
+        high = float(numeric.max()) if high is None else float(high)
+
+        if params.get("scale") == "log":
+            numeric = numeric.where(numeric > 0).map(lambda v: math.log10(v) if v == v else v)
+            low = math.log10(low) if low > 0 else 0.0
+            high = math.log10(high) if high > 0 else 0.0
+
+        if high > low:
+            scaled = ((numeric - low) / (high - low)).clip(0, 1)
+        else:
+            # Every value is the same and no scale was given: nothing to rank by.
+            scaled = pd.Series(0.5, index=series.index).where(numeric.notna())
+        return scaled
+
     def _score_field(self, series: pd.Series, scoring_type: str, params: dict) -> pd.Series:
-        """Score a single field."""
+        """Score a single field. Always returns values from 0 to 1 with no NaN."""
         if scoring_type == "linear":
-            # Normalize numeric values to 0-1
-            numeric = pd.to_numeric(series, errors="coerce")
-            if numeric.max() > numeric.min():
-                return (numeric - numeric.min()) / (numeric.max() - numeric.min())
-            return pd.Series(0.5, index=series.index)
+            return self._scaled(series, params).fillna(0.0)
 
         elif scoring_type == "threshold":
             # Binary: above threshold = 1, below = 0
-            threshold = params.get("threshold", 50)
-            numeric = pd.to_numeric(series, errors="coerce").fillna(0)
-            return (numeric >= threshold).astype(float)
+            threshold = _to_number(params.get("threshold", 50))
+            numeric = series.map(_to_number).astype(float)
+            return (numeric >= threshold).fillna(False).astype(float)
 
         elif scoring_type == "categorical":
             # Map specific values to scores
-            value_scores = params.get("values", {})
-            return series.apply(
-                lambda x: value_scores.get(str(x).lower().strip(), 0) if pd.notna(x) else 0
-            ).fillna(0)
+            value_scores = {str(k).lower().strip(): v for k, v in params.get("values", {}).items()}
+            return series.map(lambda x: _category_score(x, value_scores)).astype(float)
 
         elif scoring_type == "completeness":
             # 1 if field is populated, 0 if empty
-            return series.apply(
-                lambda x: 1.0 if pd.notna(x) and str(x).strip() != "" else 0.0
-            )
+            return series.map(lambda x: 1.0 if cols.is_filled(x) else 0.0).astype(float)
 
         elif scoring_type == "inverse":
             # Lower values score higher (e.g., days since last activity)
-            numeric = pd.to_numeric(series, errors="coerce")
-            if numeric.max() > numeric.min():
-                return 1 - (numeric - numeric.min()) / (numeric.max() - numeric.min())
-            return pd.Series(0.5, index=series.index)
+            scaled = self._scaled(series, params)
+            return (1 - scaled).where(scaled.notna(), 0.0)
 
         return pd.Series(0.0, index=series.index)
 
     def _find_col(self, df: pd.DataFrame, field: str) -> str | None:
-        if field in df.columns:
+        """Resolve a criterion field to a data column.
+
+        An exact name wins (case and spaces ignored). Known short names
+        ("email", "phone", "company", "title", "country", "employee",
+        "revenue", "industry", "linkedin", "score") go to the raw data column.
+        There is no loose substring search, so "score" never picks up
+        "icp_fit_score" and "email" never picks up "email_category".
+        """
+        own_output = f"{self.name}_score"
+        if field in df.columns and field != own_output:
             return field
-        for col in df.columns:
-            if field in col.lower():
-                return col
-        return None
+        wanted = _key(field)
+        if not wanted:
+            return None
+        # A profile never reads the score column it writes itself.
+        by_key = {_key(c): c for c in reversed(list(df.columns)) if c != own_output}
+        if wanted in by_key:
+            return by_key[wanted]
+
+        if wanted == "email":
+            found = cols.email_columns(df)
+        elif wanted == "phone":
+            found = cols.phone_columns(df)
+        elif wanted == "company":
+            found = cols.company_columns(df)
+        elif wanted == "title":
+            title = cols.title_column(df)
+            found = [title] if title else []
+        elif wanted == "country":
+            found = cols.country_columns(df)
+        else:
+            found = [by_key[name] for name in _ALIASES.get(wanted, ()) if name in by_key]
+        return found[0] if found else None
 
     def to_dict(self) -> dict:
         return {
@@ -108,11 +222,12 @@ class ScoringProfile:
             "created_at": self.created_at,
             "last_run": self.last_run,
             "run_count": self.run_count,
+            "last_skipped": self.last_skipped,
         }
 
 
 class DynamicScoringEngine:
-    """Manages multiple scoring profiles and real-time rescoring."""
+    """Manages multiple scoring profiles. Scores are recomputed each time they are asked for."""
 
     def __init__(self):
         self.profiles: dict[str, ScoringProfile] = {}
@@ -120,10 +235,11 @@ class DynamicScoringEngine:
 
     def _load_defaults(self):
         """Load default scoring profiles."""
-        # ICP fit profile
+        # ICP fit profile. Size and revenue use fixed log scales, so a record
+        # scores the same alone or inside a batch.
         p = ScoringProfile("icp_fit", "Ideal Customer Profile fit scoring")
-        p.add_criterion("employee", 0.25, "linear")
-        p.add_criterion("revenue", 0.20, "linear")
+        p.add_criterion("employee", 0.25, "linear", {"min": 1, "max": 10000, "scale": "log"})
+        p.add_criterion("revenue", 0.20, "linear", {"min": 100000, "max": 1000000000, "scale": "log"})
         p.add_criterion("industry", 0.20, "categorical",
                        {"values": {"technology": 1.0, "saas": 1.0, "finance": 0.8,
                                   "healthcare": 0.7, "manufacturing": 0.5}})
@@ -135,7 +251,7 @@ class DynamicScoringEngine:
 
         # Engagement profile
         p = ScoringProfile("engagement", "Engagement-based scoring")
-        p.add_criterion("score", 0.40, "linear")
+        p.add_criterion("score", 0.40, "linear", {"min": 0, "max": 100})
         p.add_criterion("email", 0.20, "completeness")
         p.add_criterion("phone", 0.20, "completeness")
         p.add_criterion("linkedin", 0.20, "completeness")
@@ -167,13 +283,19 @@ class DynamicScoringEngine:
         return p
 
     def score_with_profile(self, df: pd.DataFrame, profile_name: str) -> pd.DataFrame:
-        """Score a DataFrame using a specific profile."""
+        """Score a DataFrame using a specific profile.
+
+        An unknown profile name adds no column. The reason is stored in
+        ``df.attrs["scoring_error"]`` on the returned frame.
+        """
         df = df.copy()
 
         profile = self.profiles.get(profile_name)
         if not profile:
-            df[f"{profile_name}_score"] = 50.0
+            known = ", ".join(sorted(self.profiles))
+            df.attrs["scoring_error"] = f"Unknown scoring profile '{profile_name}'. Known profiles: {known}"
             return df
+        df.attrs.pop("scoring_error", None)
 
         scores = profile.score(df)
         df[f"{profile_name}_score"] = scores
@@ -181,12 +303,15 @@ class DynamicScoringEngine:
         return df
 
     def score_all_profiles(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Score with ALL profiles simultaneously."""
+        """Score with every profile. Each profile reads the input data only."""
+        source = df
         df = df.copy()
+        df.attrs.pop("scoring_error", None)
 
         for name, profile in self.profiles.items():
-            scores = profile.score(df)
-            df[f"{name}_score"] = scores
+            # Score against the frame as it came in, so one profile never
+            # reads a score column another profile has just added.
+            df[f"{name}_score"] = profile.score(source)
 
         # Composite score = average of all profiles
         score_cols = [f"{name}_score" for name in self.profiles.keys() if f"{name}_score" in df.columns]

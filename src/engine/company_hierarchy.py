@@ -1,8 +1,25 @@
-"""Company hierarchy — parent/subsidiary relationship mapping."""
+"""Company hierarchy: parent and subsidiary links between companies.
+
+Each company has at most one parent. Moving a company to a new parent takes
+it off the old parent's list, and a link that would make a loop is refused.
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
+
+
+def _employee_count(company: dict) -> float:
+    """Employee count as a number. Missing or unreadable counts as 0."""
+    value = company.get("employees", 0)
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return value if value == value else 0
+    try:
+        return float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return 0
 
 
 class CompanyHierarchy:
@@ -27,7 +44,11 @@ class CompanyHierarchy:
 
     def set_parent(self, child_id: str, parent_id: str,
                    relationship: str = "subsidiary") -> dict:
-        """Set parent-child relationship between companies."""
+        """Set parent-child relationship between companies.
+
+        A company that already has a parent is moved: it is taken off the
+        old parent's list of children first.
+        """
         if child_id == parent_id:
             return {"error": "Company cannot be its own parent"}
 
@@ -35,11 +56,18 @@ class CompanyHierarchy:
         if self._would_create_cycle(child_id, parent_id):
             return {"error": "Would create circular relationship"}
 
+        previous = self.relationships.get(child_id)
+        if previous:
+            old_children = self.children_index.get(previous["parent_id"], [])
+            while child_id in old_children:
+                old_children.remove(child_id)
+
         self.relationships[child_id] = {
             "parent_id": parent_id,
             "relationship_type": relationship,
         }
-        self.children_index[parent_id].append(child_id)
+        if child_id not in self.children_index[parent_id]:
+            self.children_index[parent_id].append(child_id)
 
         return {
             "child_id": child_id,
@@ -55,8 +83,9 @@ class CompanyHierarchy:
 
         parent_id = self.relationships[child_id]["parent_id"]
         del self.relationships[child_id]
-        if child_id in self.children_index[parent_id]:
-            self.children_index[parent_id].remove(child_id)
+        children = self.children_index.get(parent_id, [])
+        while child_id in children:
+            children.remove(child_id)
 
         return {"child_id": child_id, "status": "unlinked"}
 
@@ -71,23 +100,35 @@ class CompanyHierarchy:
             "relationship": rel["relationship_type"],
         }
 
+    def _child_ids(self, company_id: str) -> list[str]:
+        """Direct children, each once, and only those whose parent is still this company."""
+        seen = []
+        for child_id in self.children_index.get(company_id, []):
+            if child_id in seen:
+                continue
+            if self.relationships.get(child_id, {}).get("parent_id") == company_id:
+                seen.append(child_id)
+        return seen
+
     def get_children(self, company_id: str) -> list[dict]:
         """Get all direct children of a company."""
-        child_ids = self.children_index.get(company_id, [])
         return [
             {
                 "company": self.companies.get(cid, {"id": cid}),
                 "relationship": self.relationships.get(cid, {}).get("relationship_type", "subsidiary"),
             }
-            for cid in child_ids
+            for cid in self._child_ids(company_id)
         ]
 
-    def get_full_tree(self, company_id: str) -> dict:
+    def get_full_tree(self, company_id: str, _path: tuple = ()) -> dict:
         """Get the full hierarchy tree starting from a company."""
         company = self.companies.get(company_id, {"id": company_id})
+        path = _path + (company_id,)
         children = []
-        for child_id in self.children_index.get(company_id, []):
-            children.append(self.get_full_tree(child_id))
+        for child_id in self._child_ids(company_id):
+            if child_id in path:
+                continue  # never follow a loop
+            children.append(self.get_full_tree(child_id, path))
 
         return {
             "company": company,
@@ -120,7 +161,7 @@ class CompanyHierarchy:
 
         parent_id = self.relationships[company_id]["parent_id"]
         siblings = []
-        for child_id in self.children_index.get(parent_id, []):
+        for child_id in self._child_ids(parent_id):
             if child_id != company_id:
                 siblings.append(self.companies.get(child_id, {"id": child_id}))
 
@@ -135,20 +176,31 @@ class CompanyHierarchy:
                 roots.append(self.companies[cid])
         return roots
 
-    def aggregate_employees(self, company_id: str) -> dict:
-        """Aggregate employee count across hierarchy."""
-        company = self.companies.get(company_id, {})
-        total = company.get("employees", 0)
+    def _descendant_ids(self, company_id: str) -> list[str]:
+        """Every company below this one, each once."""
+        found: list[str] = []
+        seen = {company_id}
+        queue = [company_id]
+        while queue:
+            for child_id in self._child_ids(queue.pop()):
+                if child_id not in seen:
+                    seen.add(child_id)
+                    found.append(child_id)
+                    queue.append(child_id)
+        return found
 
-        for child_id in self.children_index.get(company_id, []):
-            child_agg = self.aggregate_employees(child_id)
-            total += child_agg["total_employees"]
+    def aggregate_employees(self, company_id: str) -> dict:
+        """Aggregate employee count across hierarchy. Each company is counted once."""
+        company = self.companies.get(company_id, {})
+        direct = _employee_count(company)
+        total = direct + sum(_employee_count(self.companies.get(cid, {}))
+                             for cid in self._descendant_ids(company_id))
 
         return {
             "company_id": company_id,
-            "direct_employees": company.get("employees", 0),
+            "direct_employees": direct,
             "total_employees": total,
-            "subsidiaries": len(self.children_index.get(company_id, [])),
+            "subsidiaries": len(self._child_ids(company_id)),
         }
 
     def get_stats(self) -> dict:
@@ -172,11 +224,8 @@ class CompanyHierarchy:
         return current in visited
 
     def _count_descendants(self, company_id: str) -> int:
-        """Count total descendants recursively."""
-        count = 0
-        for child_id in self.children_index.get(company_id, []):
-            count += 1 + self._count_descendants(child_id)
-        return count
+        """Count total descendants."""
+        return len(self._descendant_ids(company_id))
 
     def _max_depth(self) -> int:
         """Calculate maximum hierarchy depth."""

@@ -1,4 +1,9 @@
-"""Email deliverability dashboard — bounce rates, domain health, risk scoring."""
+"""Email deliverability summary: category mix, domain breakdown and send segments.
+
+This module measures nothing itself. It adds up the ``email_category`` and
+``deliverability_score`` columns that the validation stage has already
+written. There is no bounce rate here: no mail is sent and none is tracked.
+"""
 
 from __future__ import annotations
 
@@ -6,33 +11,95 @@ from datetime import datetime
 
 import pandas as pd
 
+from engine import columns as cols
+
+# Category names as the validation stage writes them, in one spelling
+# ("catch-all", "Catch All" and "catch_all" are the same thing).
+SAFE = {"valid"}
+BLOCK = {"invalid", "disposable"}
+REVIEW = {"risky", "catch_all", "role_based"}
+
+
+def _category_key(value) -> str:
+    """One spelling per category. Missing gives ""."""
+    return cols.text(value).lower().replace("-", "_").replace(" ", "_")
+
+
+def _named(df: pd.DataFrame, names: list[str]) -> str | None:
+    by_name = {str(c).lower(): c for c in reversed(list(df.columns))}
+    for name in names:
+        if name in by_name:
+            return by_name[name]
+    return None
+
+
+def _category_column(df: pd.DataFrame) -> str | None:
+    found = _named(df, ["email_category", "category"])
+    if found:
+        return found
+    for col in df.columns:
+        lower = str(col).lower()
+        if "email" in lower and "category" in lower:
+            return col
+    return None
+
+
+def _score_column(df: pd.DataFrame) -> str | None:
+    found = _named(df, ["deliverability_score", "email_score", "deliverability"])
+    if found:
+        return found
+    for col in df.columns:
+        lower = str(col).lower()
+        if ("deliverability" in lower or "email_score" in lower) and pd.api.types.is_numeric_dtype(df[col]):
+            return col
+    return None
+
+
+def _email_domains(df: pd.DataFrame) -> pd.Series | None:
+    """The mail domain per row: an existing domain column, else the part after "@"."""
+    domain_col = _named(df, ["email_domain", "domain"])
+    if domain_col:
+        return df[domain_col].map(lambda v: cols.text(v).lower() or None)
+    email_col = cols.primary_email_column(df)
+    if not email_col:
+        return None
+    return df[email_col].map(
+        lambda v: cols.text(v).rsplit("@", 1)[1].lower() if "@" in cols.text(v) else None
+    )
+
 
 def analyze_deliverability(df: pd.DataFrame) -> dict:
-    """Generate a comprehensive deliverability analysis."""
-    # Find email-related columns
-    email_col = _find_col(df, "email")
-    category_col = _find_col(df, "email_category") or _find_col(df, "category")
-    score_col = _find_col(df, "deliverability") or _find_col(df, "email_score")
-    domain_col = _find_col(df, "domain")
+    """Summarise the email categories and scores already in the data.
+
+    Rates are shares of the rows that have a category. Nothing is verified
+    here: run the validation stage first.
+    """
+    category_col = _category_column(df)
+    score_col = _score_column(df)
 
     report = {
         "total_records": len(df),
         "analyzed_at": datetime.now().isoformat(),
     }
 
+    categories = df[category_col].map(_category_key) if category_col else None
+
     # Category distribution
-    if category_col and category_col in df.columns:
-        cats = df[category_col].value_counts().to_dict()
-        total_categorized = sum(cats.values())
-        report["categories"] = {str(k): v for k, v in cats.items()}
-        report["valid_rate"] = round(cats.get("valid", 0) / total_categorized, 3) if total_categorized > 0 else 0
-        report["invalid_rate"] = round(cats.get("invalid", 0) / total_categorized, 3) if total_categorized > 0 else 0
-        report["risky_rate"] = round(
-            (cats.get("risky", 0) + cats.get("catch_all", 0) + cats.get("role_based", 0)) / total_categorized, 3
-        ) if total_categorized > 0 else 0
+    if categories is not None:
+        cats = df[category_col].dropna().map(cols.text)
+        report["categories"] = {str(k): int(v) for k, v in cats[cats != ""].value_counts().items()}
+        known = categories[categories != ""]
+        total_categorized = len(known)
+
+        def rate(names: set) -> float:
+            return round(int(known.isin(names).sum()) / total_categorized, 3) if total_categorized > 0 else 0
+
+        report["valid_rate"] = rate(SAFE)
+        report["invalid_rate"] = rate({"invalid"})
+        report["risky_rate"] = rate(REVIEW)
 
     # Deliverability score stats
-    if score_col and score_col in df.columns:
+    if score_col:
         scores = pd.to_numeric(df[score_col], errors="coerce").dropna()
         if len(scores) > 0:
             report["score_stats"] = {
@@ -44,9 +111,9 @@ def analyze_deliverability(df: pd.DataFrame) -> dict:
             }
 
     # Domain-level analysis
-    if domain_col and domain_col in df.columns:
-        domain_health = _analyze_domains(df, domain_col, category_col, score_col)
-        report["domain_analysis"] = domain_health
+    domains = _email_domains(df)
+    if domains is not None and domains.notna().any():
+        report["domain_analysis"] = _analyze_domains(domains, categories)
 
     # Risk segments
     report["risk_segments"] = _segment_by_risk(df, category_col, score_col)
@@ -57,24 +124,18 @@ def analyze_deliverability(df: pd.DataFrame) -> dict:
     return report
 
 
-def _analyze_domains(df: pd.DataFrame, domain_col: str,
-                     category_col: str | None, score_col: str | None) -> dict:
-    """Analyze deliverability per domain."""
-    domains = df[domain_col].dropna()
-    unique_domains = domains.nunique()
+def _analyze_domains(domains: pd.Series, categories: pd.Series | None) -> dict:
+    """Count records per mail domain, with the valid and invalid share when categories exist."""
+    filled = domains.dropna()
+    counts = filled.value_counts()
 
-    # Top domains by volume
-    top_domains = domains.value_counts().head(10).to_dict()
-
-    # Domain health (if category available)
     domain_health = []
-    if category_col and category_col in df.columns:
-        for domain in domains.value_counts().head(20).index:
-            subset = df[df[domain_col] == domain]
+    if categories is not None:
+        for domain in counts.head(10).index:
+            subset = categories[(domains == domain).to_numpy()]
             total = len(subset)
-            valid = int((subset[category_col] == "valid").sum()) if category_col in subset.columns else 0
-            invalid = int((subset[category_col] == "invalid").sum()) if category_col in subset.columns else 0
-
+            valid = int(subset.isin(SAFE).sum())
+            invalid = int((subset == "invalid").sum())
             domain_health.append({
                 "domain": str(domain),
                 "total": total,
@@ -84,9 +145,9 @@ def _analyze_domains(df: pd.DataFrame, domain_col: str,
             })
 
     return {
-        "unique_domains": unique_domains,
-        "top_domains": {str(k): v for k, v in top_domains.items()},
-        "domain_health": domain_health[:10],
+        "unique_domains": int(filled.nunique()),
+        "top_domains": {str(k): int(v) for k, v in counts.head(10).items()},
+        "domain_health": domain_health,
     }
 
 
@@ -96,16 +157,11 @@ def _segment_by_risk(df: pd.DataFrame, category_col: str | None,
     segments = {"safe_to_send": 0, "review_needed": 0, "do_not_send": 0, "unknown": 0}
 
     if category_col and category_col in df.columns:
-        for _, row in df.iterrows():
-            cat = str(row.get(category_col, "")).lower()
-            if cat == "valid":
-                segments["safe_to_send"] += 1
-            elif cat in ("invalid", "disposable"):
-                segments["do_not_send"] += 1
-            elif cat in ("risky", "catch_all", "role_based"):
-                segments["review_needed"] += 1
-            else:
-                segments["unknown"] += 1
+        categories = df[category_col].map(_category_key)
+        segments["safe_to_send"] = int(categories.isin(SAFE).sum())
+        segments["do_not_send"] = int(categories.isin(BLOCK).sum())
+        segments["review_needed"] = int(categories.isin(REVIEW).sum())
+        segments["unknown"] = len(df) - sum(segments.values())
     elif score_col and score_col in df.columns:
         scores = pd.to_numeric(df[score_col], errors="coerce")
         segments["safe_to_send"] = int((scores >= 0.7).sum())
@@ -127,28 +183,28 @@ def _generate_deliverability_recs(report: dict) -> list[str]:
 
     valid_rate = report.get("valid_rate", 1)
     if valid_rate < 0.8:
-        recs.append(f"Email validity rate is {valid_rate:.0%} — clean list before sending to protect sender reputation")
+        recs.append(f"Email validity rate is {valid_rate:.0%}. Clean the list before sending to protect sender reputation")
 
     invalid_rate = report.get("invalid_rate", 0)
     if invalid_rate > 0.1:
-        recs.append(f"Remove {invalid_rate:.0%} invalid emails immediately — these will hard bounce")
+        recs.append(f"Remove the {invalid_rate:.0%} invalid emails before sending. These are likely to hard bounce")
 
     risky_rate = report.get("risky_rate", 0)
     if risky_rate > 0.15:
-        recs.append(f"{risky_rate:.0%} of emails are risky — verify catch-all domains before bulk sending")
+        recs.append(f"{risky_rate:.0%} of emails are risky. Verify catch-all domains before bulk sending")
 
     score_stats = report.get("score_stats", {})
     if score_stats.get("below_threshold", 0) > 0:
-        recs.append(f"{score_stats['below_threshold']} records have low deliverability scores — suppress or re-verify")
+        recs.append(f"{score_stats['below_threshold']} records have low deliverability scores. Suppress or re-verify them")
 
-    if not recs:
-        recs.append("Deliverability looks healthy — continue monitoring for drift")
+    if "valid_rate" not in report and "score_stats" not in report:
+        recs.append("No email category or deliverability score column found. Run email validation first")
+    elif not recs:
+        recs.append("No deliverability problem found in the validation results")
 
     return recs
 
 
 def _find_col(df: pd.DataFrame, keyword: str) -> str | None:
-    for col in df.columns:
-        if keyword in col.lower():
-            return col
-    return None
+    """Exact column name lookup (case ignored). Kept for callers of the old helper."""
+    return _named(df, [keyword.lower()])

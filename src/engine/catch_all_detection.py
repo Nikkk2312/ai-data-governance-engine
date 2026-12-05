@@ -1,17 +1,28 @@
-"""Catch-all domain detection — identify domains that accept all emails."""
+"""Catch-all domain hint: guess which domains may accept any address.
+
+This is a pattern heuristic over the addresses already in the list. No mail
+server is asked and no DNS record is read, so the result is a hint, not a
+verification. The "confidence" is a rule score, not a measured probability.
+
+A domain is flagged only when its addresses look machine made (random or
+not name-like). Having few records, or all different addresses, is normal
+for any company and never flags a domain on its own.
+"""
 
 from __future__ import annotations
 
 import re
-import hashlib
 
 import pandas as pd
 
+from engine import columns as cols
 
-# Known catch-all domain patterns
+METHOD_NOTE = "Pattern heuristic over the addresses in this list. No mail server or DNS record is checked."
+
+# Labels kept for callers that import them. No check in this module uses them.
 KNOWN_CATCH_ALL_INDICATORS = {
-    "small_company_domain",  # Small companies often use catch-all
-    "custom_domain_no_mx_provider",  # Custom domains without major MX
+    "small_company_domain",
+    "custom_domain_no_mx_provider",
 }
 
 # Major email providers (rarely catch-all)
@@ -20,55 +31,55 @@ MAJOR_PROVIDERS = {
     "icloud.com", "protonmail.com", "zoho.com", "mail.com",
 }
 
-# Known business email providers (usually NOT catch-all)
+# Mail host names kept for callers that import them. MX records are not read
+# here, so no check in this module uses them.
 HOSTED_PROVIDERS_MX = {
     "google", "outlook", "microsoft", "proofpoint", "mimecast",
     "barracuda", "forcepoint",
 }
 
 
-def detect_catch_all(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Detect likely catch-all domains using heuristic analysis.
+def _split_email(value) -> tuple[str, str]:
+    """(local part, domain) in lower case, or ("", "") when the cell is not an email."""
+    email = cols.text(value).lower()
+    if "@" not in email:
+        return "", ""
+    local, domain = email.rsplit("@", 1)
+    return local, domain
 
-    Uses statistical analysis of email patterns per domain to predict
-    catch-all behavior without SMTP probing.
+
+def detect_catch_all(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Flag domains whose addresses look machine made (a hint, not a check).
+
+    Works from the local parts seen per domain in this list. No SMTP or DNS
+    lookup is made. Domains with fewer than two addresses are "unknown".
     """
     df = df.copy()
 
-    email_col = None
-    for col in df.columns:
-        if "email" in col.lower():
-            email_col = col
-            break
-
+    email_col = cols.primary_email_column(df)
     if not email_col:
         return df, {"error": "No email column found"}
 
-    # Extract domains and analyze patterns
-    df["_domain"] = df[email_col].apply(
-        lambda x: str(x).split("@")[1].lower() if pd.notna(x) and "@" in str(x) else ""
-    )
+    parts = [_split_email(value) for value in df[email_col]]
 
-    domain_stats = {}
-    for domain in df["_domain"].unique():
-        if not domain or domain in MAJOR_PROVIDERS:
-            continue
+    # Local parts seen per domain, in one pass
+    by_domain: dict[str, list[str]] = {}
+    for local, domain in parts:
+        if domain and domain not in MAJOR_PROVIDERS:
+            by_domain.setdefault(domain, []).append(local)
 
-        domain_emails = df[df["_domain"] == domain][email_col].dropna()
-        if len(domain_emails) < 2:
-            continue
-
-        # Analyze local part patterns
-        local_parts = [str(e).split("@")[0].lower() for e in domain_emails]
-        domain_stats[domain] = _analyze_domain_pattern(local_parts, domain)
+    domain_stats = {
+        domain: _analyze_domain_pattern(local_parts, domain)
+        for domain, local_parts in by_domain.items()
+        if len(local_parts) >= 2
+    }
 
     # Apply predictions
     predictions = []
     confidences = []
     reasons = []
 
-    for _, row in df.iterrows():
-        domain = row.get("_domain", "")
+    for _, domain in parts:
         if domain in MAJOR_PROVIDERS:
             predictions.append("not_catch_all")
             confidences.append(0.95)
@@ -81,14 +92,13 @@ def detect_catch_all(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         else:
             predictions.append("unknown")
             confidences.append(0.0)
-            reasons.append("Insufficient data")
+            reasons.append("Insufficient data" if domain else "No email")
 
     df["catch_all_prediction"] = predictions
     df["catch_all_confidence"] = confidences
     df["catch_all_reason"] = reasons
-    df.drop(columns=["_domain"], inplace=True)
 
-    pred_counts = pd.Series(predictions).value_counts().to_dict()
+    pred_counts = {str(k): int(v) for k, v in pd.Series(predictions, dtype=object).value_counts().items()}
 
     report = {
         "total_analyzed": len(df),
@@ -97,17 +107,23 @@ def detect_catch_all(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "likely_catch_all_domains": [
             d for d, s in domain_stats.items() if s["prediction"] == "likely_catch_all"
         ],
+        "method": "pattern_heuristic",
+        "note": METHOD_NOTE,
     }
 
     return df, report
 
 
 def _analyze_domain_pattern(local_parts: list[str], domain: str) -> dict:
-    """Analyze email patterns for a domain to predict catch-all."""
+    """Score one domain from the local parts seen for it.
+
+    Points are tenths. Random-looking or non-name local parts are the
+    signals. "All different" and "few records" only add weight once a signal
+    is present: on their own they describe every normal company.
+    """
     total = len(local_parts)
 
-    # Indicators of catch-all
-    score = 0.0
+    points = 0
     reasons = []
 
     # Check for random/hash-like local parts
@@ -115,35 +131,37 @@ def _analyze_domain_pattern(local_parts: list[str], domain: str) -> dict:
     random_ratio = random_count / total if total > 0 else 0
 
     if random_ratio > 0.5:
-        score += 0.3
+        points += 3
         reasons.append(f"{random_ratio:.0%} random-looking local parts")
-
-    # Check for very diverse patterns (catch-all accepts anything)
-    unique_ratio = len(set(local_parts)) / total if total > 0 else 0
-    if unique_ratio == 1.0 and total > 3:
-        score += 0.2
-        reasons.append("All unique local parts")
 
     # Check for non-name patterns
     non_name = sum(1 for lp in local_parts if not _looks_like_name(lp))
     non_name_ratio = non_name / total if total > 0 else 0
     if non_name_ratio > 0.7:
-        score += 0.2
+        points += 2
         reasons.append(f"{non_name_ratio:.0%} non-name patterns")
 
-    # Small domains more likely to be catch-all
-    if total < 5:
-        score += 0.1
-        reasons.append("Small domain (few records)")
+    if points > 0:
+        # Supporting detail only
+        unique_ratio = len(set(local_parts)) / total if total > 0 else 0
+        if unique_ratio == 1.0 and total > 3:
+            points += 2
+            reasons.append("All unique local parts")
+
+        if total < 5:
+            points += 1
+            reasons.append("Small domain (few records)")
+
+    score = points / 10
 
     # Determine prediction
-    if score >= 0.5:
+    if points >= 5:
         return {
             "prediction": "likely_catch_all",
             "confidence": min(score, 0.85),
             "reason": "; ".join(reasons),
         }
-    elif score >= 0.3:
+    elif points >= 3:
         return {
             "prediction": "possibly_catch_all",
             "confidence": score,
@@ -152,7 +170,7 @@ def _analyze_domain_pattern(local_parts: list[str], domain: str) -> dict:
     else:
         return {
             "prediction": "not_catch_all",
-            "confidence": 1.0 - score,
+            "confidence": round(1.0 - score, 2),
             "reason": "Normal email patterns",
         }
 

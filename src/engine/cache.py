@@ -1,10 +1,25 @@
-"""Verification result caching — avoid re-verifying recently checked records."""
+"""Verification result caching: avoid re-verifying recently checked records.
+
+The cache is a dictionary in memory. It holds only what callers put in with
+``set`` and it is gone when the process stops.
+"""
 
 from __future__ import annotations
 
 import hashlib
-import json
 from datetime import datetime, timedelta
+
+
+def _identifier_text(identifier) -> str:
+    """The identifier as lower-case text. Missing values (None, NaN) give an empty string."""
+    if identifier is None:
+        return ""
+    try:
+        if identifier != identifier:  # NaN
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(identifier).strip().lower()
 
 
 class VerificationCache:
@@ -12,6 +27,7 @@ class VerificationCache:
 
     Stores email verification, DNS checks, enrichment results, etc.
     Default TTL: 7 days for email verification, 24h for DNS, 30 days for enrichment.
+    A blank or missing identifier is never stored and never found.
     """
 
     DEFAULT_TTLS = {
@@ -31,11 +47,14 @@ class VerificationCache:
 
     def _make_key(self, category: str, identifier: str) -> str:
         """Create a cache key from category + identifier."""
-        raw = f"{category}:{identifier.strip().lower()}"
+        raw = f"{category}:{_identifier_text(identifier)}"
         return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
     def get(self, category: str, identifier: str) -> dict | None:
         """Get a cached result. Returns None if not found or expired."""
+        if not _identifier_text(identifier):
+            self._stats["misses"] += 1
+            return None
         key = self._make_key(category, identifier)
         entry = self._store.get(key)
 
@@ -54,22 +73,33 @@ class VerificationCache:
         self._stats["hits"] += 1
         return entry["result"]
 
-    def set(self, category: str, identifier: str, result: dict, ttl: timedelta = None) -> None:
-        """Store a verification result in cache."""
+    def set(self, category: str, identifier: str, result: dict, ttl: timedelta = None) -> bool:
+        """Store a verification result in cache.
+
+        Returns True when stored. A blank or missing identifier is not
+        stored (False), so one blank entry can never answer every blank lookup.
+        """
+        clean = _identifier_text(identifier)
+        if not clean:
+            return False
         key = self._make_key(category, identifier)
         effective_ttl = ttl or self.DEFAULT_TTLS.get(category, self._default_ttl)
 
+        now = datetime.now()
         self._store[key] = {
             "category": category,
-            "identifier": identifier.strip().lower(),
+            "identifier": clean,
             "result": result,
-            "cached_at": datetime.now().isoformat(),
-            "expires_at": (datetime.now() + effective_ttl).isoformat(),
+            "cached_at": now.isoformat(),
+            "expires_at": (now + effective_ttl).isoformat(),
         }
         self._stats["sets"] += 1
+        return True
 
     def invalidate(self, category: str, identifier: str) -> bool:
         """Manually invalidate a cached entry."""
+        if not _identifier_text(identifier):
+            return False
         key = self._make_key(category, identifier)
         if key in self._store:
             del self._store[key]
@@ -124,7 +154,7 @@ class VerificationCache:
         return entries
 
     def bulk_get(self, category: str, identifiers: list[str]) -> tuple[dict[str, dict], list[str]]:
-        """Bulk lookup — returns (cached_results, uncached_identifiers)."""
+        """Bulk lookup: returns (cached_results, uncached_identifiers)."""
         cached = {}
         uncached = []
         for identifier in identifiers:
@@ -139,6 +169,6 @@ class VerificationCache:
         """Bulk store results. Returns count stored."""
         count = 0
         for identifier, result in results.items():
-            self.set(category, identifier, result, ttl)
-            count += 1
+            if self.set(category, identifier, result, ttl):
+                count += 1
         return count

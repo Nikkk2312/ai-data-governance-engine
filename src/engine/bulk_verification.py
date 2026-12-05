@@ -1,22 +1,80 @@
-"""Bulk verification — single and batch email/phone verification."""
+"""Bulk verification: format checks for single values and lists of emails and phones.
+
+What is checked: email syntax, a short list of disposable domains, a short
+list of role prefixes, and the digit count of a phone number. Nothing else.
+No DNS lookup is made, no mail server is asked and no phone network is
+contacted, so "valid" here means "well formed", not "this mailbox exists".
+"""
 
 from __future__ import annotations
 
 import re
+import uuid
 from datetime import datetime
 
 import pandas as pd
 
+from engine import columns as cols
+
+CHECK_NOTE = (
+    "Format checks only: syntax, a disposable domain list and role prefixes. "
+    "No DNS lookup or mailbox check is made."
+)
+PHONE_NOTE = "Digit count only (7 to 15 digits). The number is not dialled or looked up."
+
+EMAIL_CHECKS = ["syntax", "disposable_domain_list", "role_prefix"]
+
+_LOCAL_PART = re.compile(r"^[a-z0-9_%+\-]+(\.[a-z0-9_%+\-]+)*$")
+_DOMAIN_LABEL = re.compile(r"^[a-z0-9]([a-z0-9\-]*[a-z0-9])?$")
+
+DISPOSABLE_DOMAINS = {"mailinator.com", "tempmail.com", "guerrillamail.com", "yopmail.com",
+                      "throwaway.email", "10minutemail.com", "trashmail.com"}
+ROLE_PREFIXES = {"info", "admin", "support", "sales", "noreply", "no-reply",
+                 "postmaster", "webmaster", "abuse"}
+
+
+def _syntax_ok(email: str) -> bool:
+    """True for a well formed address.
+
+    The local part may not start or end with a dot or hold two dots in a
+    row. The domain needs at least two labels, no empty label, and a last
+    label of two or more letters.
+    """
+    if email.count("@") != 1:
+        return False
+    local, domain = email.split("@")
+    if not local or len(local) > 64 or len(domain) > 253:
+        return False
+    if not _LOCAL_PART.match(local):
+        return False
+    labels = domain.split(".")
+    if len(labels) < 2 or not all(_DOMAIN_LABEL.match(label) for label in labels):
+        return False
+    return len(labels[-1]) >= 2 and labels[-1].isalpha()
+
+
+def _summary(results: list[dict]) -> dict:
+    total = len(results)
+    valid = sum(1 for r in results if r["status"] == "valid")
+    risky = sum(1 for r in results if r["status"] == "risky")
+    return {
+        "total": total,
+        "valid": valid,
+        "risky": risky,
+        "invalid": total - valid - risky,
+        "valid_pct": round(valid / total * 100, 1),
+    }
+
 
 class BulkVerifier:
-    """Provides single-transaction and bulk list verification."""
+    """Format checks for one value or a whole list (no network use)."""
 
     def __init__(self):
         self.verification_results: list[dict] = []
         self.batch_jobs: dict[str, dict] = {}
 
     def verify_single(self, email: str = None, phone: str = None) -> dict:
-        """Real-time single-transaction verification."""
+        """Check one email and/or one phone number. Format checks only."""
         result = {"timestamp": datetime.now().isoformat()}
 
         if email:
@@ -30,8 +88,12 @@ class BulkVerifier:
 
     def verify_batch(self, emails: list[str] = None, phones: list[str] = None,
                      batch_id: str = None) -> dict:
-        """Batch verification of email/phone lists."""
-        batch_id = batch_id or f"batch_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        """Batch check of email/phone lists. Format checks only.
+
+        In the summaries "risky" (disposable or role address) is counted on
+        its own and is not part of "invalid".
+        """
+        batch_id = batch_id or f"batch_{uuid.uuid4().hex[:12]}"
 
         results = {"batch_id": batch_id, "emails": [], "phones": [], "started_at": datetime.now().isoformat()}
 
@@ -45,61 +107,47 @@ class BulkVerifier:
 
         # Summary stats
         if results["emails"]:
-            valid_emails = sum(1 for e in results["emails"] if e["status"] == "valid")
-            results["email_summary"] = {
-                "total": len(results["emails"]),
-                "valid": valid_emails,
-                "invalid": len(results["emails"]) - valid_emails,
-                "valid_pct": round(valid_emails / len(results["emails"]) * 100, 1),
-            }
+            results["email_summary"] = _summary(results["emails"])
 
         if results["phones"]:
-            valid_phones = sum(1 for p in results["phones"] if p["status"] == "valid")
-            results["phone_summary"] = {
-                "total": len(results["phones"]),
-                "valid": valid_phones,
-                "invalid": len(results["phones"]) - valid_phones,
-                "valid_pct": round(valid_phones / len(results["phones"]) * 100, 1),
-            }
+            results["phone_summary"] = _summary(results["phones"])
 
+        results["note"] = CHECK_NOTE
         results["completed_at"] = datetime.now().isoformat()
         self.batch_jobs[batch_id] = results
         return results
 
     def verify_dataframe(self, df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-        """Verify all emails and phones in a DataFrame."""
+        """Check the main email column and the first phone column of a DataFrame."""
         df = df.copy()
 
-        email_col = None
-        phone_col = None
-        for col in df.columns:
-            if "email" in col.lower() and not email_col:
-                email_col = col
-            if any(x in col.lower() for x in ["phone", "mobile"]) and not phone_col:
-                phone_col = col
+        email_col = cols.primary_email_column(df)
+        phone_found = cols.phone_columns(df)
+        phone_col = phone_found[0] if phone_found else None
 
         stats = {"email_results": {}, "phone_results": {}}
 
         if email_col:
-            email_results = df[email_col].apply(
-                lambda x: self._verify_email(str(x)) if pd.notna(x) else self._verify_email("")
-            )
-            df["email_verification_status"] = email_results.apply(lambda x: x["status"])
-            df["email_verification_reason"] = email_results.apply(lambda x: x.get("reason", ""))
+            email_results = [self._verify_email(value) for value in df[email_col]]
+            df["email_verification_status"] = [r["status"] for r in email_results]
+            df["email_verification_reason"] = [r.get("reason", "") for r in email_results]
 
-            status_counts = df["email_verification_status"].value_counts().to_dict()
-            stats["email_results"] = status_counts
+            stats["email_results"] = {
+                str(k): int(v) for k, v in df["email_verification_status"].value_counts().items()
+            }
+            stats["email_column"] = str(email_col)
 
         if phone_col:
-            phone_results = df[phone_col].apply(
-                lambda x: self._verify_phone(str(x)) if pd.notna(x) else self._verify_phone("")
-            )
-            df["phone_verification_status"] = phone_results.apply(lambda x: x["status"])
+            phone_results = [self._verify_phone(value) for value in df[phone_col]]
+            df["phone_verification_status"] = [r["status"] for r in phone_results]
 
-            status_counts = df["phone_verification_status"].value_counts().to_dict()
-            stats["phone_results"] = status_counts
+            stats["phone_results"] = {
+                str(k): int(v) for k, v in df["phone_verification_status"].value_counts().items()
+            }
+            stats["phone_column"] = str(phone_col)
 
         stats["records_verified"] = len(df)
+        stats["note"] = CHECK_NOTE
         return df, stats
 
     def get_batch_results(self, batch_id: str) -> dict:
@@ -112,44 +160,45 @@ class BulkVerifier:
         }
 
     def _verify_email(self, email: str) -> dict:
-        """Verify a single email address."""
-        if not email or not email.strip():
-            return {"email": email, "status": "invalid", "reason": "empty"}
+        """Check the format of a single email address (no DNS, no mailbox check)."""
+        cleaned = cols.text(email).lower()
+        if not cleaned:
+            return {"email": email if isinstance(email, str) else None, "status": "invalid", "reason": "empty"}
 
-        email = email.strip().lower()
+        email = cleaned
 
         # Syntax check
-        if not re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', email):
+        if not _syntax_ok(email):
             return {"email": email, "status": "invalid", "reason": "syntax_error"}
 
         local, domain = email.rsplit("@", 1)
 
         # Disposable domain check
-        disposable = {"mailinator.com", "tempmail.com", "guerrillamail.com", "yopmail.com",
-                      "throwaway.email", "10minutemail.com", "trashmail.com"}
-        if domain in disposable:
+        if domain in DISPOSABLE_DOMAINS:
             return {"email": email, "status": "risky", "reason": "disposable_domain"}
 
         # Role-based check
-        role_prefixes = {"info", "admin", "support", "sales", "noreply", "no-reply",
-                        "postmaster", "webmaster", "abuse"}
         prefix = local.split(".")[0] if "." in local else local
-        if prefix in role_prefixes:
+        if prefix in ROLE_PREFIXES:
             return {"email": email, "status": "risky", "reason": "role_based"}
 
-        # Valid
-        return {"email": email, "status": "valid", "reason": "passed_all_checks"}
+        # Well formed. Whether the mailbox exists was not checked.
+        return {"email": email, "status": "valid", "reason": "syntax_ok",
+                "checks": list(EMAIL_CHECKS), "mailbox_checked": False}
 
     def _verify_phone(self, phone: str) -> dict:
-        """Verify a single phone number."""
-        if not phone or not phone.strip():
-            return {"phone": phone, "status": "invalid", "reason": "empty"}
+        """Check the digit count of a single phone number (7 to 15 digits)."""
+        shown = cols.text(phone)
+        if not shown:
+            return {"phone": phone if isinstance(phone, str) else None, "status": "invalid", "reason": "empty"}
 
-        digits = re.sub(r'[^\d]', '', phone)
+        # A number read from a spreadsheet as a float ends in ".0"
+        shown = re.sub(r"\.0+$", "", shown) if re.fullmatch(r"\d+\.0+", shown) else shown
+        digits = re.sub(r'[^\d]', '', shown)
 
         if len(digits) < 7:
-            return {"phone": phone, "status": "invalid", "reason": "too_short"}
+            return {"phone": shown, "status": "invalid", "reason": "too_short"}
         if len(digits) > 15:
-            return {"phone": phone, "status": "invalid", "reason": "too_long"}
+            return {"phone": shown, "status": "invalid", "reason": "too_long"}
 
-        return {"phone": phone, "status": "valid", "digits": len(digits)}
+        return {"phone": shown, "status": "valid", "reason": "length_ok", "digits": len(digits)}

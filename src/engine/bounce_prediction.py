@@ -1,21 +1,24 @@
-"""Bounce prediction — ML model to predict email bounce likelihood."""
+"""Bounce risk score: rule-based estimate of how likely an email is to bounce.
+
+No statistical model is used here and nothing was fitted to data. Each rule
+below has a hand-set weight between 0 and 1. The rules that fire for an
+address are combined so that every extra risk signal can only raise the score
+(1 minus the product of 1 minus each weight). No mail server is contacted.
+"""
 
 from __future__ import annotations
 
 import re
-from datetime import datetime
 
 import pandas as pd
-import numpy as np
 
+from engine import columns as cols
 
-# Feature weights for bounce prediction (trained on typical patterns)
+# Hand-set rule weights (not learned from data). Only rules that are really
+# evaluated are listed here.
 FEATURE_WEIGHTS = {
     "disposable_domain": 0.9,
     "role_based": 0.3,
-    "free_email": -0.1,
-    "domain_age_unknown": 0.2,
-    "no_mx_record": 0.8,
     "syntax_issues": 0.95,
     "catch_all_domain": 0.4,
     "inactive_signal": 0.6,
@@ -24,9 +27,16 @@ FEATURE_WEIGHTS = {
     "numeric_local_part": 0.25,
     "special_chars": 0.2,
     "subdomain_email": 0.15,
-    "recently_created": 0.1,
     "typo_domain": 0.7,
 }
+
+# Score given to an address that trips no rule. A fixed floor, not a measurement.
+BASELINE_SCORE = 0.05
+
+METHOD_NOTE = "Hand-set rule weights. No model is fitted and no mail server is contacted."
+
+# Columns this module adds. They never count as input on a second run.
+OUTPUT_COLUMNS = ("bounce_probability", "bounce_risk", "bounce_factors")
 
 # Common domain typos
 DOMAIN_TYPOS = {
@@ -50,46 +60,85 @@ ROLE_PREFIXES = {
     "no-reply", "postmaster", "webmaster", "abuse", "billing",
 }
 
+# Second-level labels used under country domains: "co.in", "com.br", "ac.uk"
+_SECOND_LEVEL = {"co", "com", "org", "net", "ac", "gov", "edu", "or", "ne", "go", "gob", "nic", "res", "ltd", "plc"}
+
+_BOUNCE_WORDS = {"true", "yes", "y", "hard", "bounced", "hard_bounce", "hard bounce"}
+
+
+def _has_subdomain(domain: str) -> bool:
+    """True when the address sits on a subdomain ("mail.northwind.example").
+
+    Country domains with a second level ("northwind.co.in", "northwind.com.br")
+    are plain registered domains, not subdomains.
+    """
+    labels = [part for part in domain.split(".") if part]
+    registered = 3 if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL else 2
+    return len(labels) > registered
+
+
+def _bounced_before(value) -> bool:
+    """True when a bounce column says the address has bounced: a count above 0 or a yes word."""
+    if not cols.is_filled(value):
+        return False
+    if isinstance(value, bool):
+        return value
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError):
+        return str(value).strip().lower() in _BOUNCE_WORDS
+
+
+def _risk_level(score: float) -> str:
+    if score >= 0.7:
+        return "high"
+    elif score >= 0.4:
+        return "medium"
+    elif score >= 0.1:
+        return "low"
+    return "safe"
+
 
 def predict_bounce(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Predict bounce probability for each email in the DataFrame."""
+    """Score each email for bounce risk with fixed rules (no model, no network).
+
+    Adds ``bounce_probability`` (0 to 1), ``bounce_risk`` and
+    ``bounce_factors``. A row with no email gets no probability and the risk
+    label "no_email". Safe to run more than once.
+    """
     df = df.copy()
 
-    email_col = None
-    for col in df.columns:
-        if "email" in col.lower():
-            email_col = col
-            break
-
+    email_col = cols.primary_email_column(df)
     if not email_col:
         return df, {"error": "No email column found"}
+
+    bounce_cols = [c for c in df.columns
+                   if "bounce" in str(c).lower() and c not in OUTPUT_COLUMNS]
 
     scores = []
     risk_levels = []
     factors_list = []
 
     for _, row in df.iterrows():
-        email = str(row.get(email_col, "")).lower().strip()
-        score, factors = _compute_bounce_score(email, row)
+        email = cols.text(row[email_col]).lower()
+        if not email:
+            scores.append(float("nan"))
+            risk_levels.append("no_email")
+            factors_list.append("no_email")
+            continue
+
+        score, factors = _compute_bounce_score(email, row, bounce_cols)
         scores.append(round(score, 3))
-
-        if score >= 0.7:
-            risk_levels.append("high")
-        elif score >= 0.4:
-            risk_levels.append("medium")
-        elif score >= 0.1:
-            risk_levels.append("low")
-        else:
-            risk_levels.append("safe")
-
+        risk_levels.append(_risk_level(score))
         factors_list.append(", ".join(factors[:3]) if factors else "")
 
     df["bounce_probability"] = scores
     df["bounce_risk"] = risk_levels
     df["bounce_factors"] = factors_list
 
-    risk_dist = pd.Series(risk_levels).value_counts().to_dict()
-    avg_score = np.mean(scores) if scores else 0
+    risk_dist = {str(k): int(v) for k, v in pd.Series(risk_levels, dtype=object).value_counts().items()}
+    scored = [s for s in scores if s == s]
+    avg_score = sum(scored) / len(scored) if scored else 0.0
 
     report = {
         "total_analyzed": len(df),
@@ -98,110 +147,100 @@ def predict_bounce(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "high_risk_count": risk_dist.get("high", 0),
         "recommended_suppressions": risk_dist.get("high", 0),
         "model_features_used": len(FEATURE_WEIGHTS),
+        "method": "rule_based",
+        "note": METHOD_NOTE,
+        "rows_without_email": risk_dist.get("no_email", 0),
     }
 
     return df, report
 
 
-def _compute_bounce_score(email: str, row: pd.Series) -> tuple[float, list[str]]:
-    """Compute bounce probability score for a single email."""
+def _compute_bounce_score(email: str, row: pd.Series, bounce_cols: list = None) -> tuple[float, list[str]]:
+    """Bounce risk score for one email (0 to 1) and the rules that fired."""
     if not email or "@" not in email:
         return 0.95, ["invalid_email"]
 
+    if bounce_cols is None:
+        bounce_cols = [c for c in row.index if "bounce" in str(c).lower() and c not in OUTPUT_COLUMNS]
+
     local, domain = email.rsplit("@", 1)
     features_triggered = []
-    score = 0.0
-    total_weight = 0.0
 
     # Check syntax
     if not re.match(r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', email):
         features_triggered.append("syntax_issues")
-        score += FEATURE_WEIGHTS["syntax_issues"]
-        total_weight += 1
 
     # Check disposable domain
     if domain in DISPOSABLE_DOMAINS:
         features_triggered.append("disposable_domain")
-        score += FEATURE_WEIGHTS["disposable_domain"]
-        total_weight += 1
 
     # Check role-based
     local_prefix = local.split(".")[0] if "." in local else local
     if local_prefix in ROLE_PREFIXES:
         features_triggered.append("role_based")
-        score += FEATURE_WEIGHTS["role_based"]
-        total_weight += 1
 
     # Check typo domains
     if domain in DOMAIN_TYPOS:
         features_triggered.append("typo_domain")
-        score += FEATURE_WEIGHTS["typo_domain"]
-        total_weight += 1
 
     # Check long local part
     if len(local) > 40:
         features_triggered.append("long_local_part")
-        score += FEATURE_WEIGHTS["long_local_part"]
-        total_weight += 1
 
     # Check numeric-only local part
     if re.match(r'^\d+$', local):
         features_triggered.append("numeric_local_part")
-        score += FEATURE_WEIGHTS["numeric_local_part"]
-        total_weight += 1
 
     # Check special characters
     if re.search(r'[+!#$%^&*]', local):
         features_triggered.append("special_chars")
-        score += FEATURE_WEIGHTS["special_chars"]
-        total_weight += 1
 
     # Check subdomain email
-    if domain.count('.') > 1 and not domain.endswith('.uk') and not domain.endswith('.au'):
+    if _has_subdomain(domain):
         features_triggered.append("subdomain_email")
-        score += FEATURE_WEIGHTS["subdomain_email"]
-        total_weight += 1
 
     # Check for previous bounce indicators in row
-    for col_name, val in row.items():
-        col_lower = str(col_name).lower()
-        if "bounce" in col_lower and pd.notna(val):
-            if str(val).lower() in ["true", "1", "yes", "hard"]:
-                features_triggered.append("previous_bounce")
-                score += FEATURE_WEIGHTS["previous_bounce"]
-                total_weight += 1
-                break
+    if any(_bounced_before(row[c]) for c in bounce_cols):
+        features_triggered.append("previous_bounce")
 
     # Check catch-all indicators
-    if "catch_all_prediction" in row.index:
-        if row.get("catch_all_prediction") == "likely_catch_all":
-            features_triggered.append("catch_all_domain")
-            score += FEATURE_WEIGHTS["catch_all_domain"]
-            total_weight += 1
+    if "catch_all_prediction" in row.index and row["catch_all_prediction"] == "likely_catch_all":
+        features_triggered.append("catch_all_domain")
 
     # Check inactive signals
-    if "email_activity_risk" in row.index:
-        if row.get("email_activity_risk") == "high":
-            features_triggered.append("inactive_signal")
-            score += FEATURE_WEIGHTS["inactive_signal"]
-            total_weight += 1
+    if "email_activity_risk" in row.index and row["email_activity_risk"] == "high":
+        features_triggered.append("inactive_signal")
 
-    # Normalize score to 0-1
-    if total_weight > 0:
-        final_score = min(score / max(total_weight, 1), 1.0)
-    else:
-        final_score = 0.05  # baseline for unknown
+    if not features_triggered:
+        return BASELINE_SCORE, features_triggered
 
-    return final_score, features_triggered
+    # Combine so that an extra signal never lowers the result
+    clean = 1.0
+    for name in features_triggered:
+        clean *= 1.0 - FEATURE_WEIGHTS[name]
+    return min(1.0 - clean, 1.0), features_triggered
 
 
 def filter_high_bounce_risk(df: pd.DataFrame, threshold: float = 0.7) -> tuple[pd.DataFrame, dict]:
-    """Filter out high bounce-risk emails."""
+    """Drop rows whose bounce risk score is at or above the threshold.
+
+    Rows with no email have no score and are kept. Without an email column
+    nothing is removed and the report carries an "error".
+    """
     if "bounce_probability" not in df.columns:
-        df, _ = predict_bounce(df)
+        df, report = predict_bounce(df)
+        if "bounce_probability" not in df.columns:
+            return df, {"before": len(df), "after": len(df), "removed": 0, "threshold": threshold,
+                        "error": report.get("error", "No email column found")}
 
     before = len(df)
-    df_filtered = df[df["bounce_probability"] < threshold].copy()
+    try:
+        threshold = float(threshold)
+    except (TypeError, ValueError):
+        return df, {"before": before, "after": before, "removed": 0, "threshold": threshold,
+                    "error": f"Threshold must be a number, got {threshold!r}"}
+    probability = pd.to_numeric(df["bounce_probability"], errors="coerce")
+    df_filtered = df[~(probability >= threshold).to_numpy()].copy()
 
     return df_filtered, {
         "before": before,

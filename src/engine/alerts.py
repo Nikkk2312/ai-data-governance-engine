@@ -1,4 +1,10 @@
-"""Data quality alerts — threshold-based monitoring and alerting."""
+"""Data quality alerts: threshold checks on one DataFrame.
+
+``run_all_alerts`` runs five checks: completeness, duplicate emails, invalid
+emails, stale records and record count. The schema check runs only when a
+list of expected columns is passed. Nothing is sent anywhere: the alerts are
+returned to the caller.
+"""
 
 from __future__ import annotations
 
@@ -6,24 +12,43 @@ from datetime import datetime
 
 import pandas as pd
 
+from engine import columns as cols
 
-# Default alert thresholds
+# Default alert thresholds.
+# Used by run_all_alerts: completeness_min, duplicate_rate_max, stale_rate_max,
+# invalid_email_rate_max. The last three keys are kept for callers that read
+# this table, but no check in this module uses them yet.
 DEFAULT_THRESHOLDS = {
     "completeness_min": 0.70,
-    "validity_min": 0.80,
     "duplicate_rate_max": 0.10,
     "stale_rate_max": 0.20,
     "invalid_email_rate_max": 0.15,
+    "validity_min": 0.80,
     "pii_columns_max": 3,
     "health_score_min": 60,
 }
 
+UNUSED_THRESHOLDS = ("validity_min", "pii_columns_max", "health_score_min")
+
+_TRUE_WORDS = {"true", "1", "1.0", "yes", "y", "t"}
+
+
+def _is_true(value) -> bool:
+    """True for a yes flag in any spelling: True, 1, "true", "Yes". Missing is not true."""
+    if not cols.is_filled(value):
+        return False
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in _TRUE_WORDS
+
 
 def check_completeness_alert(df: pd.DataFrame, threshold: float = 0.70) -> dict | None:
-    """Alert if overall completeness drops below threshold."""
+    """Alert if overall completeness drops below threshold. An empty frame has nothing to measure."""
     total_cells = df.shape[0] * df.shape[1]
-    filled_cells = df.notna().sum().sum()
-    completeness = filled_cells / total_cells if total_cells > 0 else 0
+    if total_cells == 0:
+        return None
+    filled_cells = int(df.notna().sum().sum())
+    completeness = filled_cells / total_cells
 
     if completeness < threshold:
         return {
@@ -37,19 +62,29 @@ def check_completeness_alert(df: pd.DataFrame, threshold: float = 0.70) -> dict 
     return None
 
 
-def check_duplicate_alert(df: pd.DataFrame, threshold: float = 0.10) -> dict | None:
-    """Alert if duplicate rate exceeds threshold."""
-    email_col = None
+def _duplicate_check_column(df: pd.DataFrame):
+    """The email column to count repeats in: the normalized copy when there is one."""
     for col in df.columns:
-        if "email" in col.lower() and "normalized" in col.lower():
-            email_col = col
-            break
+        lower = str(col).lower()
+        if "email" in lower and "normalized" in lower:
+            return col
+    return cols.primary_email_column(df)
+
+
+def check_duplicate_alert(df: pd.DataFrame, threshold: float = 0.10) -> dict | None:
+    """Alert if the share of repeated emails exceeds threshold.
+
+    Only filled emails are counted. Blank cells are not duplicates of each other.
+    """
+    email_col = _duplicate_check_column(df)
 
     if not email_col:
         return None
 
-    total = len(df)
-    unique = df[email_col].nunique()
+    emails = [cols.text(v).lower() for v in df[email_col]]
+    emails = [e for e in emails if e]
+    total = len(emails)
+    unique = len(set(emails))
     dup_rate = 1 - (unique / total) if total > 0 else 0
 
     if dup_rate > threshold:
@@ -70,7 +105,7 @@ def check_invalid_email_alert(df: pd.DataFrame, threshold: float = 0.15) -> dict
         return None
 
     total = len(df)
-    invalid = len(df[df["email_category"] == "invalid"])
+    invalid = int(df["email_category"].map(lambda v: cols.text(v).lower() == "invalid").sum()) if total else 0
     rate = invalid / total if total > 0 else 0
 
     if rate > threshold:
@@ -86,12 +121,16 @@ def check_invalid_email_alert(df: pd.DataFrame, threshold: float = 0.15) -> dict
 
 
 def check_stale_alert(df: pd.DataFrame, threshold: float = 0.20) -> dict | None:
-    """Alert if stale record rate exceeds threshold."""
+    """Alert if stale record rate exceeds threshold.
+
+    The ``is_stale`` flag is read in any form: bool, nullable boolean, 0/1 or
+    text such as "True". Missing flags count as not stale.
+    """
     if "is_stale" not in df.columns:
         return None
 
     total = len(df)
-    stale = df["is_stale"].sum() if df["is_stale"].dtype == bool else 0
+    stale = int(df["is_stale"].map(_is_true).sum()) if total else 0
     rate = stale / total if total > 0 else 0
 
     if rate > threshold:
@@ -107,20 +146,20 @@ def check_stale_alert(df: pd.DataFrame, threshold: float = 0.20) -> dict | None:
 
 
 def check_schema_drift(df: pd.DataFrame, expected_columns: list[str]) -> dict | None:
-    """Alert on schema drift — missing or unexpected columns."""
+    """Alert when expected columns are missing. Extra columns are listed but do not alert."""
     current_cols = set(df.columns)
     expected = set(expected_columns)
 
-    missing = expected - current_cols
-    extra = current_cols - expected
+    missing = sorted((str(c) for c in expected - current_cols))
+    extra = sorted((str(c) for c in current_cols - expected))
 
     if missing:
         return {
             "type": "schema_drift",
             "severity": "high",
-            "message": f"Missing expected columns: {', '.join(sorted(missing))}",
-            "missing_columns": sorted(missing),
-            "extra_columns": sorted(extra)[:10],
+            "message": f"Missing expected columns: {', '.join(missing)}",
+            "missing_columns": missing,
+            "extra_columns": extra[:10],
             "triggered_at": datetime.now().isoformat(),
         }
     return None
@@ -152,8 +191,14 @@ def check_volume_anomaly(df: pd.DataFrame, expected_min: int = 10, expected_max:
     return None
 
 
-def run_all_alerts(df: pd.DataFrame, thresholds: dict | None = None) -> list[dict]:
-    """Run all alert checks and return triggered alerts."""
+def run_all_alerts(df: pd.DataFrame, thresholds: dict | None = None,
+                   expected_columns: list[str] | None = None) -> list[dict]:
+    """Run the alert checks and return the ones that triggered.
+
+    Checks: completeness, duplicate emails, invalid emails, stale records and
+    record count (at least one row). The schema check runs only when
+    ``expected_columns`` is given.
+    """
     t = thresholds or DEFAULT_THRESHOLDS
     alerts = []
 
@@ -164,6 +209,8 @@ def run_all_alerts(df: pd.DataFrame, thresholds: dict | None = None) -> list[dic
         check_stale_alert(df, t.get("stale_rate_max", 0.20)),
         check_volume_anomaly(df, expected_min=1),
     ]
+    if expected_columns is not None:
+        checks.append(check_schema_drift(df, expected_columns))
 
     for check in checks:
         if check is not None:
