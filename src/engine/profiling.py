@@ -1,23 +1,38 @@
-"""Data profiling — statistical distributions, column analysis, and anomaly detection."""
+"""Data profiling: statistical distributions, column analysis, and anomaly detection."""
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 
 import numpy as np
 import pandas as pd
 
+from engine.columns import is_text_column
+
+
+def _stat(value, digits: int = 4) -> float:
+    """A statistic as a plain rounded float. NaN and infinity become 0.0 so the result stays valid JSON."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if math.isnan(number) or math.isinf(number):
+        return 0.0
+    return round(number, digits)
+
 
 def profile_column(series: pd.Series) -> dict:
     """Generate statistical profile for a single column."""
+    total = len(series)
     profile = {
         "name": series.name,
         "dtype": str(series.dtype),
-        "total_count": len(series),
+        "total_count": total,
         "null_count": int(series.isna().sum()),
-        "null_rate": round(series.isna().mean(), 4),
+        "null_rate": _stat(series.isna().mean()) if total > 0 else 0.0,
         "unique_count": int(series.nunique()),
-        "unique_rate": round(series.nunique() / len(series), 4) if len(series) > 0 else 0,
+        "unique_rate": round(series.nunique() / total, 4) if total > 0 else 0,
     }
 
     non_null = series.dropna()
@@ -37,17 +52,17 @@ def profile_column(series: pd.Series) -> dict:
     # Numeric columns
     if pd.api.types.is_numeric_dtype(series):
         profile["type"] = "numeric"
-        profile["mean"] = round(float(non_null.mean()), 4)
-        profile["median"] = round(float(non_null.median()), 4)
-        profile["std"] = round(float(non_null.std()), 4) if len(non_null) > 1 else 0
-        profile["min"] = float(non_null.min())
-        profile["max"] = float(non_null.max())
-        profile["q25"] = round(float(non_null.quantile(0.25)), 4)
-        profile["q75"] = round(float(non_null.quantile(0.75)), 4)
+        profile["mean"] = _stat(non_null.mean())
+        profile["median"] = _stat(non_null.median())
+        profile["std"] = _stat(non_null.std()) if len(non_null) > 1 else 0
+        profile["min"] = _stat(non_null.min(), 10)
+        profile["max"] = _stat(non_null.max(), 10)
+        profile["q25"] = _stat(non_null.quantile(0.25))
+        profile["q75"] = _stat(non_null.quantile(0.75))
         profile["iqr"] = round(profile["q75"] - profile["q25"], 4)
         try:
-            profile["skewness"] = round(float(non_null.skew()), 4) if len(non_null) > 2 else 0
-            profile["kurtosis"] = round(float(non_null.kurtosis()), 4) if len(non_null) > 3 else 0
+            profile["skewness"] = _stat(non_null.skew()) if len(non_null) > 2 else 0
+            profile["kurtosis"] = _stat(non_null.kurtosis()) if len(non_null) > 3 else 0
         except (TypeError, ValueError):
             profile["skewness"] = 0
             profile["kurtosis"] = 0
@@ -107,12 +122,14 @@ def profile_dataframe(df: pd.DataFrame) -> dict:
         profiles[col] = profile_column(df[col])
 
     # Dataset-level stats
+    total_cells = len(df) * len(df.columns)
+    total_missing = int(df.isna().sum().sum())
     summary = {
         "row_count": len(df),
         "column_count": len(df.columns),
-        "total_cells": len(df) * len(df.columns),
-        "total_missing": int(df.isna().sum().sum()),
-        "completeness": round(1 - df.isna().sum().sum() / (len(df) * len(df.columns)), 4) if len(df) > 0 else 0,
+        "total_cells": total_cells,
+        "total_missing": total_missing,
+        "completeness": round(1 - total_missing / total_cells, 4) if total_cells > 0 else 0,
         "duplicate_rows": int(df.duplicated().sum()),
         "memory_bytes": int(df.memory_usage(deep=True).sum()),
         "profiled_at": datetime.now().isoformat(),
@@ -137,7 +154,19 @@ def detect_anomalies(df: pd.DataFrame, baseline_df: pd.DataFrame = None) -> list
     anomalies = []
 
     for col in df.columns:
-        if not pd.api.types.is_numeric_dtype(df[col]):
+        # Mostly empty column. Checked for every column, whatever its type and
+        # however few values it holds, so a fully empty column is reported too.
+        null_rate = float(df[col].isna().mean()) if len(df) > 0 else 0.0
+        if null_rate > 0.5:
+            anomalies.append({
+                "type": "null_spike",
+                "column": col,
+                "severity": "high",
+                "value": round(null_rate, 3),
+                "message": f"{col}: {null_rate:.0%} null values detected",
+            })
+
+        if not pd.api.types.is_numeric_dtype(df[col]) or pd.api.types.is_bool_dtype(df[col]):
             continue
 
         series = df[col].dropna()
@@ -159,17 +188,6 @@ def detect_anomalies(df: pd.DataFrame, baseline_df: pd.DataFrame = None) -> list
                     "message": f"{col}: {len(extreme)} values exceed 3 standard deviations",
                     "details": {"mean": round(float(mean), 2), "std": round(float(std), 2)},
                 })
-
-        # Sudden null spike
-        null_rate = df[col].isna().mean()
-        if null_rate > 0.5:
-            anomalies.append({
-                "type": "null_spike",
-                "column": col,
-                "severity": "high",
-                "value": round(null_rate, 3),
-                "message": f"{col}: {null_rate:.0%} null values detected",
-            })
 
         # Compare against baseline if provided
         if baseline_df is not None and col in baseline_df.columns:
@@ -247,12 +265,12 @@ def detect_data_patterns(df: pd.DataFrame) -> list[dict]:
                 "pattern": "constant_column",
                 "column": col,
                 "message": f"{col}: contains only one value '{series.iloc[0]}'",
-                "recommendation": "Consider removing — adds no information",
+                "recommendation": "Consider removing: it adds no information",
             })
 
         # High cardinality (every value unique)
         elif series.nunique() == len(series) and len(series) > 10:
-            if pd.api.types.is_object_dtype(series):
+            if is_text_column(series):
                 patterns.append({
                     "pattern": "high_cardinality",
                     "column": col,
@@ -269,11 +287,11 @@ def detect_data_patterns(df: pd.DataFrame) -> list[dict]:
                     "pattern": "dominant_value",
                     "column": col,
                     "message": f"{col}: '{top_val}' appears in {top_freq:.0%} of records",
-                    "recommendation": "Low variance — consider if this field adds value",
+                    "recommendation": "Low variance: consider if this field adds value",
                 })
 
         # Potential PII patterns in string columns
-        if pd.api.types.is_object_dtype(series):
+        if is_text_column(series):
             sample = series.head(100).astype(str)
             # Phone-like patterns
             phone_like = sample.str.match(r"^\+?\d[\d\s\-\(\)]{7,}$").sum()

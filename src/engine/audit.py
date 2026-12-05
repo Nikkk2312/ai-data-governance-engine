@@ -1,4 +1,4 @@
-"""Audit log — tracks every mutation with field, old/new value, source, confidence, timestamp."""
+"""Audit log: tracks every mutation with field, old/new value, source, confidence, timestamp."""
 
 from __future__ import annotations
 

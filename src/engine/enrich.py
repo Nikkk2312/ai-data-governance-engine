@@ -1,16 +1,23 @@
-"""Enrichment engine — multi-source waterfall with verification layer.
+"""Enrichment engine: multi-source waterfall with a verification step.
 
 Free enrichment sources:
-- Website parse (title, meta description, tech signatures)
 - DNS/domain liveness check
-- Wikidata API for company firmographics
+- Website parse (title, meta description, tech signatures)
 - Tech-stack detection from HTML signatures
+- Wikidata API for company firmographics (accepted only when the entity's
+  official website is the record's domain)
+
+What leaves the machine: the company domain goes to DNS and to the company's
+own website, and the company name goes to Wikidata. No personal fields
+(names, emails, phone numbers) are sent anywhere.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import socket
+import time
 from urllib.parse import urlparse
 
 import pandas as pd
@@ -27,22 +34,26 @@ try:
 except ImportError:
     HAS_BS4 = False
 
+from engine import dnsutil
+from engine.dnsutil import HAS_DNS
+from engine import columns as cols
 from engine.audit import AuditLog
+from engine.validate import is_reserved_domain
 
 
 # Known tech signatures in HTML/headers (200+)
 TECH_SIGNATURES = {
     # --- Analytics & Tracking ---
-    "Google Analytics": ["google-analytics.com", "gtag/js", "ga.js", "analytics.js"],
+    "Google Analytics": ["google-analytics.com", "googletagmanager.com/gtag/js", "/ga.js"],
     "Google Tag Manager": ["googletagmanager.com", "gtm.js"],
-    "Google Analytics 4": ["gtag('config'", "G-"],
+    "Google Analytics 4": ["gtag('config', 'g-", "gtag(\"config\", \"g-", "gtag/js?id=g-"],
     "Adobe Analytics": ["omtrdc.net", "sc.omtrdc", "s_code.js", "appmeasurement"],
     "Mixpanel": ["mixpanel.com", "mixpanel.init"],
     "Amplitude": ["amplitude.com", "cdn.amplitude.com"],
     "Heap": ["heap-api.com", "heapanalytics.com"],
-    "Segment": ["cdn.segment.com", "analytics.js", "segment.io"],
+    "Segment": ["cdn.segment.com", "api.segment.io"],
     "Hotjar": ["hotjar.com", "static.hotjar.com"],
-    "FullStory": ["fullstory.com", "fs.js"],
+    "FullStory": ["fullstory.com/s/fs.js", "edge.fullstory.com"],
     "Mouseflow": ["mouseflow.com"],
     "Lucky Orange": ["luckyorange.com"],
     "Crazy Egg": ["crazyegg.com"],
@@ -51,8 +62,8 @@ TECH_SIGNATURES = {
     "Matomo": ["matomo.js", "piwik.js"],
     "Clicky": ["clicky.com", "static.getclicky.com"],
     "Kissmetrics": ["kissmetrics.com"],
-    "Snowplow": ["snowplow", "sp.js"],
-    "PostHog": ["posthog.com", "ph.js"],
+    "Snowplow": ["snowplowanalytics", "snowplow.io", "/sp.js"],
+    "PostHog": ["posthog.com", "posthog.init"],
     "Rudderstack": ["rudderstack.com"],
     "LogRocket": ["logrocket.com", "lr-ingest"],
     # --- Advertising & Pixels ---
@@ -75,7 +86,7 @@ TECH_SIGNATURES = {
     "Marketo": ["marketo.com", "munchkin.js"],
     "Pardot": ["pardot.com", "pi.pardot.com"],
     "Salesforce": ["salesforce.com", "force.com"],
-    "Mailchimp": ["mailchimp.com", "mc.js", "chimpstatic.com"],
+    "Mailchimp": ["mailchimp.com", "list-manage.com", "chimpstatic.com"],
     "ActiveCampaign": ["activecampaign.com", "trackcmp.net"],
     "Klaviyo": ["klaviyo.com", "static.klaviyo.com"],
     "Braze": ["braze.com", "sdk.iad-01.braze.com"],
@@ -142,7 +153,7 @@ TECH_SIGNATURES = {
     "HubSpot CMS": ["hs-sites.com", "hubspot.com/hubfs"],
     "Gatsby": ["gatsby", "gatsby-image"],
     # --- JavaScript Frameworks ---
-    "React": ["react", "_next/static", "__next"],
+    "React": ["react-dom", "data-reactroot", "react.production.min", "_next/static", "__next"],
     "Next.js": ["_next/static", "__NEXT_DATA__"],
     "Vue.js": ["vue.js", "vue.min.js", "vuejs"],
     "Nuxt.js": ["__nuxt", "/_nuxt/"],
@@ -162,9 +173,9 @@ TECH_SIGNATURES = {
     "Remix": ["remix.run"],
     # --- Infrastructure & Hosting ---
     "Cloudflare": ["cloudflare", "cf-ray"],
-    "AWS": ["amazonaws.com", "aws."],
+    "AWS": ["amazonaws.com", "cloudfront.net", "awsstatic.com"],
     "AWS CloudFront": ["cloudfront.net"],
-    "Google Cloud": ["googleapis.com", "storage.googleapis.com"],
+    "Google Cloud": ["storage.googleapis.com", "appspot.com", "run.app", "x-cloud-trace-context"],
     "Azure": ["azure.com", "azurewebsites.net", "azureedge.net"],
     "Vercel": ["vercel.app", "vercel.com"],
     "Netlify": ["netlify.app", "netlify.com"],
@@ -172,10 +183,10 @@ TECH_SIGNATURES = {
     "DigitalOcean": ["digitaloceanspaces.com"],
     "Fastly": ["fastly.net", "fastly.com"],
     "Akamai": ["akamai.net", "akamaihd.net"],
-    "Nginx": ["nginx"],
-    "Apache": ["apache"],
-    "Docker": ["docker"],
-    "Kubernetes": ["k8s"],
+    "Nginx": ["'server': 'nginx", "server: nginx"],
+    "Apache": ["'server': 'apache", "server: apache"],
+    "Docker": ["docker.com", "docker.io"],
+    "Kubernetes": ["kubernetes.io", "k8s.io"],
     # --- Payments ---
     "Stripe": ["js.stripe.com", "stripe.com"],
     "PayPal": ["paypal.com", "paypalobjects.com"],
@@ -235,28 +246,131 @@ TECH_SIGNATURES = {
 }
 
 
-def check_domain_liveness(domain: str) -> dict:
-    """Check if a domain resolves and is live."""
-    result = {"domain": domain, "dns_resolves": False, "http_status": None}
+MAX_HTML_BYTES = 500_000
+DNS_TIMEOUT_SECONDS = 3.0
+DEFAULT_BUDGET_SECONDS = 45.0
+ENRICHMENT_COLUMNS = ["domain_live", "http_status", "website_title", "website_description",
+                      "tech_stack", "wikidata_id", "founded_year", "employee_count", "enrichment_note"]
+_STATUS_COLUMNS = ("domain_live", "http_status", "enrichment_note")
+_USER_AGENT = "ai-data-governance-engine/0.1 (open-source data quality tool)"
 
+
+def _resolve_host(domain: str) -> tuple[str, list[str]]:
+    """Resolve a host name. Returns (status, addresses); status is "ok", "nxdomain" or "error"."""
     try:
-        socket.gethostbyname(domain)
-        result["dns_resolves"] = True
-    except (socket.gaierror, socket.timeout):
+        return "ok", [str(ipaddress.ip_address(domain.strip("[]")))]  # already an address: nothing to look up
+    except ValueError:
+        pass
+    if HAS_DNS:
+        addresses: list[str] = []
+        saw_error = False
+        for record_type in ("A", "AAAA"):
+            try:
+                addresses.extend(str(r) for r in dnsutil.resolve(domain, record_type))
+            except dnsutil.NoRecord:
+                continue
+            except Exception:
+                saw_error = True
+            if addresses:
+                break
+        if addresses:
+            return "ok", addresses
+        return ("error" if saw_error else "nxdomain"), []
+    try:
+        infos = socket.getaddrinfo(domain, None)
+        return "ok", sorted({info[4][0] for info in infos})
+    except socket.gaierror as exc:
+        return ("nxdomain" if exc.errno in (socket.EAI_NONAME, 11001) else "error"), []
+    except OSError:
+        return "error", []
+
+
+def _is_public_host(addresses: list[str]) -> bool:
+    """True only when every address is a public internet address.
+
+    The engine fetches whatever domain a list names, so it must refuse
+    loopback, private and link-local addresses (the machine's own network).
+    """
+    if not addresses:
+        return False
+    for address in addresses:
+        try:
+            if not ipaddress.ip_address(address).is_global:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _fetch_page(domain: str, timeout: float = 6.0) -> tuple[int | None, str, dict]:
+    """Fetch a site's home page safely. Returns (status, html, headers); status None when it failed."""
+    if not HAS_HTTPX:
+        return None, "", {}
+    for scheme in ("https", "http"):
+        url = f"{scheme}://{domain}"
+        try:
+            for _ in range(4):  # follow at most three redirects, checking each hop
+                host = urlparse(url).hostname or ""
+                status, addresses = _resolve_host(host)
+                if status != "ok" or not _is_public_host(addresses):
+                    return None, "", {}
+                with httpx.stream("GET", url, timeout=timeout, follow_redirects=False,
+                                  headers={"User-Agent": _USER_AGENT}) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                        url = str(resp.url.join(resp.headers["location"]))
+                        if urlparse(url).scheme not in ("http", "https"):
+                            return None, "", {}
+                        continue
+                    body = b""
+                    for chunk in resp.iter_bytes():
+                        body += chunk
+                        if len(body) >= MAX_HTML_BYTES:
+                            break
+                    return resp.status_code, body.decode(resp.encoding or "utf-8", errors="replace"), dict(resp.headers)
+        except Exception:
+            continue
+    return None, "", {}
+
+
+def check_domain_liveness(domain: str) -> dict:
+    """Check if a domain resolves and is live.
+
+    ``status`` is "live", "no_dns" (the name does not exist), "private" (it
+    points at a non-public address and was not fetched), "reserved" (an example
+    or test domain) or "error" (DNS could not be reached, nothing is known).
+    """
+    domain = (domain or "").strip().lower()
+    result = {"domain": domain, "dns_resolves": False, "http_status": None, "status": "no_dns"}
+    if not domain:
+        return result
+    if is_reserved_domain(domain):
+        result["status"] = "reserved"
         return result
 
-    if HAS_HTTPX:
-        try:
-            resp = httpx.get(f"https://{domain}", timeout=5.0, follow_redirects=True)
-            result["http_status"] = resp.status_code
-        except Exception:
-            try:
-                resp = httpx.get(f"http://{domain}", timeout=5.0, follow_redirects=True)
-                result["http_status"] = resp.status_code
-            except Exception:
-                pass
+    status, addresses = _resolve_host(domain)
+    if status != "ok":
+        result["status"] = "error" if status == "error" else "no_dns"
+        return result
+    result["dns_resolves"] = True
+    if not _is_public_host(addresses):
+        result["status"] = "private"
+        return result
 
+    result["status"] = "live"
+    http_status, _, _ = _fetch_page(domain, timeout=5.0)
+    result["http_status"] = http_status
     return result
+
+
+def detect_tech_stack(html: str, headers: dict | None = None) -> list[str]:
+    """Names of the tools whose signature appears in a page's HTML or response headers."""
+    html_lower = (html or "").lower()
+    header_str = str(headers or {}).lower()
+    detected = []
+    for tech, signatures in TECH_SIGNATURES.items():
+        if any(sig.lower() in html_lower or sig.lower() in header_str for sig in signatures):
+            detected.append(tech)
+    return sorted(set(detected))
 
 
 def parse_website(domain: str) -> dict:
@@ -266,119 +380,122 @@ def parse_website(domain: str) -> dict:
         "description": None,
         "tech_stack": [],
         "social_links": [],
+        "http_status": None,
     }
 
-    if not HAS_HTTPX or not HAS_BS4:
+    if not HAS_HTTPX or not HAS_BS4 or not domain or is_reserved_domain(domain):
         return info
 
-    try:
-        resp = httpx.get(f"https://{domain}", timeout=8.0, follow_redirects=True)
-        html = resp.text
-        headers = dict(resp.headers)
-    except Exception:
-        try:
-            resp = httpx.get(f"http://{domain}", timeout=8.0, follow_redirects=True)
-            html = resp.text
-            headers = dict(resp.headers)
-        except Exception:
-            return info
+    status, html, headers = _fetch_page(domain, timeout=8.0)
+    info["http_status"] = status
+    if status is None or not html:
+        return info
 
     soup = BeautifulSoup(html, "html.parser")
 
     # Title
     title_tag = soup.find("title")
     if title_tag:
-        info["title"] = title_tag.get_text(strip=True)
+        info["title"] = title_tag.get_text(strip=True)[:300] or None
 
     # Meta description
-    meta_desc = soup.find("meta", attrs={"name": "description"})
-    if meta_desc:
-        info["description"] = meta_desc.get("content", "")
+    meta_desc = soup.find("meta", attrs={"name": re.compile("^description$", re.IGNORECASE)})
+    if meta_desc and meta_desc.get("content"):
+        info["description"] = str(meta_desc.get("content")).strip()[:500] or None
 
-    # Tech stack detection
-    html_lower = html.lower()
-    header_str = str(headers).lower()
-    detected_tech = []
-
-    for tech, signatures in TECH_SIGNATURES.items():
-        for sig in signatures:
-            if sig.lower() in html_lower or sig.lower() in header_str:
-                detected_tech.append(tech)
-                break
-
-    info["tech_stack"] = sorted(set(detected_tech))
+    info["tech_stack"] = detect_tech_stack(html, headers)
 
     # Social links
-    social_patterns = ["linkedin.com", "twitter.com", "x.com", "facebook.com", "github.com"]
+    social_hosts = ("linkedin.com", "twitter.com", "x.com", "facebook.com", "github.com")
+    links = []
     for link in soup.find_all("a", href=True):
-        href = link["href"]
-        for pattern in social_patterns:
-            if pattern in href:
-                info["social_links"].append(href)
-                break
-
-    info["social_links"] = list(set(info["social_links"]))[:5]
+        host = (urlparse(link["href"]).hostname or "").lower()
+        if any(host == h or host.endswith("." + h) for h in social_hosts) and link["href"] not in links:
+            links.append(link["href"])
+    info["social_links"] = links[:5]
 
     return info
 
 
-def query_wikidata(company_name: str) -> dict:
-    """Query Wikidata for company firmographics."""
+def _claim_value(claims: dict, prop: str):
+    try:
+        return claims[prop][0]["mainsnak"]["datavalue"]["value"]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
+def _claim_domains(claims: dict) -> set[str]:
+    """Official website domains (P856) listed on a Wikidata entity."""
+    domains = set()
+    for claim in claims.get("P856", []):
+        try:
+            host = (urlparse(claim["mainsnak"]["datavalue"]["value"]).hostname or "").lower()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if host:
+            domains.add(host[4:] if host.startswith("www.") else host)
+    return domains
+
+
+def query_wikidata(company_name: str, domain: str | None = None) -> dict:
+    """Query Wikidata for company firmographics.
+
+    With ``domain`` the entity is accepted only when its official website on
+    Wikidata is that domain, so a company is never given the facts of another
+    one that happens to share its name. Without ``domain`` the first search hit
+    is returned and ``verified`` is False.
+    """
     info = {
         "wikidata_id": None,
         "industry": None,
         "hq_location": None,
         "founded_year": None,
         "employee_count": None,
+        "verified": False,
     }
 
-    if not HAS_HTTPX:
+    if not HAS_HTTPX or not company_name or not str(company_name).strip():
         return info
 
+    headers = {"User-Agent": _USER_AGENT}
+    wanted = (domain or "").strip().lower()
+    wanted = wanted[4:] if wanted.startswith("www.") else wanted
+
     try:
-        # Search for entity
-        search_url = "https://www.wikidata.org/w/api.php"
-        params = {
-            "action": "wbsearchentities",
-            "search": company_name,
-            "language": "en",
-            "format": "json",
-            "limit": 1,
-            "type": "item",
-        }
-        resp = httpx.get(search_url, params=params, timeout=10.0)
-        data = resp.json()
+        resp = httpx.get(
+            "https://www.wikidata.org/w/api.php",
+            params={"action": "wbsearchentities", "search": str(company_name).strip(), "language": "en",
+                    "format": "json", "limit": 3 if wanted else 1, "type": "item"},
+            timeout=8.0, headers=headers,
+        )
+        candidates = [hit["id"] for hit in resp.json().get("search", []) if hit.get("id")]
 
-        if not data.get("search"):
-            return info
+        for entity_id in candidates:
+            resp = httpx.get(f"https://www.wikidata.org/wiki/Special:EntityData/{entity_id}.json",
+                             timeout=8.0, headers=headers, follow_redirects=True)
+            claims = resp.json().get("entities", {}).get(entity_id, {}).get("claims", {})
 
-        entity_id = data["search"][0]["id"]
-        info["wikidata_id"] = entity_id
+            if wanted:
+                sites = _claim_domains(claims)
+                if not any(site == wanted or site.endswith("." + wanted) or wanted.endswith("." + site)
+                           for site in sites):
+                    continue
+                info["verified"] = True
 
-        # Fetch entity details
-        entity_url = f"https://www.wikidata.org/wiki/Special:EntityData/{entity_id}.json"
-        resp = httpx.get(entity_url, timeout=10.0)
-        entity_data = resp.json()
-        claims = entity_data.get("entities", {}).get(entity_id, {}).get("claims", {})
-
-        # P452 = industry
-        if "P452" in claims:
-            industry_id = claims["P452"][0]["mainsnak"]["datavalue"]["value"]["id"]
-            info["industry"] = industry_id  # Would need another lookup for label
-
-        # P159 = headquarters location
-        if "P159" in claims:
-            hq_id = claims["P159"][0]["mainsnak"]["datavalue"]["value"]["id"]
-            info["hq_location"] = hq_id
-
-        # P571 = inception/founded
-        if "P571" in claims:
-            time_val = claims["P571"][0]["mainsnak"]["datavalue"]["value"]["time"]
-            info["founded_year"] = time_val[:5].lstrip("+")
-
-        # P1128 = employees
-        if "P1128" in claims:
-            info["employee_count"] = claims["P1128"][0]["mainsnak"]["datavalue"]["value"]["amount"]
+            info["wikidata_id"] = entity_id
+            industry = _claim_value(claims, "P452")
+            if isinstance(industry, dict):
+                info["industry"] = industry.get("id")  # a Wikidata item id; the label needs another lookup
+            hq = _claim_value(claims, "P159")
+            if isinstance(hq, dict):
+                info["hq_location"] = hq.get("id")
+            founded = _claim_value(claims, "P571")
+            if isinstance(founded, dict) and founded.get("time"):
+                info["founded_year"] = str(founded["time"])[:5].lstrip("+")
+            employees = _claim_value(claims, "P1128")
+            if isinstance(employees, dict) and employees.get("amount"):
+                info["employee_count"] = str(employees["amount"]).lstrip("+")
+            break
 
     except Exception:
         pass
@@ -386,118 +503,204 @@ def query_wikidata(company_name: str) -> dict:
     return info
 
 
+def _record_domain(row: pd.Series) -> str | None:
+    """Company domain of a record: a cleaned website or domain column, else the email's domain."""
+    canonical = [c for c in row.index if str(c).lower().endswith("_canonical")]
+    raw = [c for c in row.index if str(c).lower() in ("domain", "website", "company_domain", "url")]
+    for col in canonical + raw:
+        value = cols.text(row[col]).lower()
+        value = re.sub(r"^https?://", "", value).split("/")[0]
+        value = value[4:] if value.startswith("www.") else value
+        if value and "." in value and " " not in value and "@" not in value:
+            return value
+    return None
+
+
+def _record_company(row: pd.Series) -> str | None:
+    for col in row.index:
+        if str(col).lower() in ("company", "company_name", "organization", "organisation", "account", "account_name"):
+            if cols.is_filled(row[col]):
+                return cols.text(row[col])
+    return None
+
+
+def _enrich_domain(domain: str, company: str | None, use_wikidata: bool = True) -> dict:
+    """All lookups for one company domain. Called once per distinct domain."""
+    fields: dict = {}
+    liveness = check_domain_liveness(domain)
+    status = liveness["status"]
+
+    if status == "reserved":
+        fields["enrichment_note"] = "example or test domain, not looked up"
+        return fields
+    if status == "error":
+        fields["enrichment_note"] = "DNS could not be reached, not looked up"
+        fields["_network_error"] = True
+        return fields
+
+    fields["domain_live"] = bool(liveness["dns_resolves"])
+    if status == "no_dns":
+        fields["enrichment_note"] = "domain does not exist"
+        return fields
+    if status == "private":
+        fields["enrichment_note"] = "domain points at a private address, not fetched"
+        return fields
+
+    fields["http_status"] = liveness["http_status"]
+    notes = ["website reachable" if liveness["http_status"] else "domain exists, website did not answer"]
+
+    if HAS_HTTPX and HAS_BS4 and liveness["http_status"]:
+        site = parse_website(domain)
+        if site["title"]:
+            fields["website_title"] = site["title"]
+        if site["description"]:
+            fields["website_description"] = site["description"]
+        if site["tech_stack"]:
+            fields["tech_stack"] = ", ".join(site["tech_stack"])
+
+    if use_wikidata and company and HAS_HTTPX:
+        wiki = query_wikidata(company, domain)
+        if wiki["verified"] and wiki["wikidata_id"]:
+            fields["wikidata_id"] = wiki["wikidata_id"]
+            if wiki["founded_year"]:
+                fields["founded_year"] = wiki["founded_year"]
+            if wiki["employee_count"]:
+                fields["employee_count"] = wiki["employee_count"]
+            notes.append("matched on Wikidata by website")
+
+    fields["enrichment_note"] = "; ".join(notes)
+    return fields
+
+
+_SOURCES = {"domain_live": ("dns_check", 1.0), "website_title": ("website_parse", 0.9),
+            "website_description": ("website_parse", 0.85), "tech_stack": ("html_signature_detect", 0.8),
+            "wikidata_id": ("wikidata", 0.95), "founded_year": ("wikidata", 0.9),
+            "employee_count": ("wikidata", 0.85)}
+
+
 def enrich_record(row: pd.Series, idx: int, audit: AuditLog) -> dict:
     """Run the enrichment waterfall for a single record."""
-    enriched_fields = {}
-    domain = None
-
-    # Find domain (check various column naming patterns)
-    domain_cols = [c for c in row.index if "canonical" in c.lower() or "domain" in c.lower()]
-    for col in domain_cols:
-        val = row[col]
-        if pd.notna(val) and isinstance(val, str) and "." in val and " " not in val:
-            domain = val
-            break
-
-    if not domain or not isinstance(domain, str):
-        return enriched_fields
-
-    # Step 1: Domain liveness
-    liveness = check_domain_liveness(domain)
-    enriched_fields["domain_live"] = liveness["dns_resolves"]
-    enriched_fields["http_status"] = liveness["http_status"]
-
-    if liveness["dns_resolves"]:
-        audit.log_enrichment(idx, "domain_live", None, True, "dns_check", 1.0)
-
-    # Step 2: Website parse (if httpx + bs4 available)
-    if HAS_HTTPX and HAS_BS4 and liveness["dns_resolves"]:
-        website_info = parse_website(domain)
-
-        if website_info["title"]:
-            enriched_fields["website_title"] = website_info["title"]
-            audit.log_enrichment(idx, "website_title", None, website_info["title"], "website_parse", 0.9)
-
-        if website_info["description"]:
-            enriched_fields["website_description"] = website_info["description"]
-            audit.log_enrichment(idx, "website_description", None, website_info["description"], "website_parse", 0.85)
-
-        if website_info["tech_stack"]:
-            enriched_fields["tech_stack"] = ", ".join(website_info["tech_stack"])
-            audit.log_enrichment(idx, "tech_stack", None, enriched_fields["tech_stack"], "html_signature_detect", 0.8)
-
-    # Step 3: Wikidata (for larger/known companies)
-    company_name = None
-    for col in row.index:
-        if "company" in col.lower() and "clean" not in col.lower():
-            company_name = row[col]
-            break
-
-    if company_name and HAS_HTTPX:
-        wiki_info = query_wikidata(str(company_name))
-        if wiki_info["wikidata_id"]:
-            enriched_fields["wikidata_id"] = wiki_info["wikidata_id"]
-            audit.log_enrichment(idx, "wikidata_id", None, wiki_info["wikidata_id"], "wikidata", 0.95)
-
-        if wiki_info["founded_year"]:
-            enriched_fields["founded_year"] = wiki_info["founded_year"]
-            audit.log_enrichment(idx, "founded_year", None, wiki_info["founded_year"], "wikidata", 0.9)
-
-        if wiki_info["employee_count"]:
-            enriched_fields["employee_count"] = wiki_info["employee_count"]
-            audit.log_enrichment(idx, "employee_count", None, wiki_info["employee_count"], "wikidata", 0.85)
-
-    return enriched_fields
+    domain = _record_domain(row)
+    if not domain:
+        return {}
+    fields = _enrich_domain(domain, _record_company(row))
+    fields.pop("_network_error", None)
+    for field, value in fields.items():
+        if field in _SOURCES and value not in (None, False):
+            audit.log_enrichment(idx, field, None, value, *_SOURCES[field])
+    return fields
 
 
-def enrich_dataframe(df: pd.DataFrame, audit: AuditLog, max_records: int | None = None) -> pd.DataFrame:
-    """Run enrichment waterfall on the full dataset."""
+def enrich_dataframe(df: pd.DataFrame, audit: AuditLog, max_records: int | None = None,
+                     budget_seconds: float | None = DEFAULT_BUDGET_SECONDS, use_wikidata: bool = True) -> pd.DataFrame:
+    """Run enrichment waterfall on the full dataset.
+
+    Each distinct company domain is looked up once and the result is shared by
+    every record of that company. The work stops when DNS is clearly
+    unreachable or the time budget runs out; records that were not reached say
+    so in ``enrichment_note``. ``df.attrs["enrichment"]`` holds a summary.
+    """
     df = df.copy()
-    limit = max_records or len(df)
+    for col in ENRICHMENT_COLUMNS:
+        if col in _STATUS_COLUMNS or col not in df.columns:
+            df[col] = pd.Series(None, index=df.index, dtype=object)
+        else:
+            df[col] = df[col].astype(object)  # a column that came with the data: only blanks get filled
 
-    # Initialize enrichment columns
-    new_cols = ["domain_live", "http_status", "website_title", "website_description",
-                "tech_stack", "wikidata_id", "founded_year", "employee_count"]
-    for col in new_cols:
-        if col not in df.columns:
-            df[col] = None
+    rows = list(df.index[: max_records] if max_records else df.index)
+    record_domains = {idx: _record_domain(df.loc[idx]) for idx in rows}
+    companies: dict[str, str | None] = {}
+    for idx, domain in record_domains.items():
+        if domain and domain not in companies:
+            companies[domain] = _record_company(df.loc[idx])
 
-    for idx in range(min(limit, len(df))):
-        row = df.iloc[idx]
-        enriched = enrich_record(row, idx, audit)
-        for field, value in enriched.items():
+    summary = {"records": len(df), "records_with_domain": sum(1 for d in record_domains.values() if d),
+               "distinct_domains": len(companies), "domains_checked": 0, "live": 0, "not_live": 0,
+               "reserved": 0, "not_reached": 0, "wikidata_matches": 0, "network": "ok"}
+
+    deadline = time.monotonic() + budget_seconds if budget_seconds else None
+    results: dict[str, dict] = {}
+    consecutive_errors = 0
+    for domain, company in companies.items():
+        if consecutive_errors >= 3:
+            summary["network"] = "unreachable"
+            results[domain] = {"enrichment_note": "DNS could not be reached, not looked up"}
+            summary["not_reached"] += 1
+            continue
+        if deadline and time.monotonic() > deadline and not is_reserved_domain(domain):
+            summary["network"] = "time_budget_reached" if summary["network"] == "ok" else summary["network"]
+            results[domain] = {"enrichment_note": "not looked up: time budget for this run was used up"}
+            summary["not_reached"] += 1
+            continue
+
+        fields = _enrich_domain(domain, company, use_wikidata=use_wikidata)
+        if fields.pop("_network_error", False):
+            consecutive_errors += 1
+            summary["not_reached"] += 1
+        else:
+            consecutive_errors = 0
+            if is_reserved_domain(domain):
+                summary["reserved"] += 1
+            else:
+                summary["domains_checked"] += 1
+                summary["live" if fields.get("domain_live") else "not_live"] += 1
+                summary["wikidata_matches"] += 1 if fields.get("wikidata_id") else 0
+        results[domain] = fields
+
+    for idx, domain in record_domains.items():
+        if not domain:
+            df.at[idx, "enrichment_note"] = "no company domain on this record"
+            continue
+        for field, value in results.get(domain, {}).items():
+            if field not in _STATUS_COLUMNS and cols.is_filled(df.at[idx, field]):
+                continue  # keep the value the list already had
             df.at[idx, field] = value
+            if field in _SOURCES and value not in (None, False):
+                audit.log_enrichment(idx, field, None, value, *_SOURCES[field])
 
+    summary["note"] = {
+        "ok": "Each distinct company domain was looked up once.",
+        "unreachable": "DNS could not be reached, so nothing was looked up. The data is unchanged.",
+        "time_budget_reached": "The time budget ran out before every domain was looked up. Run Enrich again to continue.",
+    }[summary["network"]]
+    if summary["reserved"] and not summary["domains_checked"] and summary["network"] == "ok":
+        summary["note"] = ("Every domain in this list is an example or test domain (such as .example), "
+                           "so there was nothing to look up. Real domains are checked for DNS, website and tech stack.")
+    df.attrs["enrichment"] = summary
     return df
 
 
-def enrich_single_domain(domain: str) -> dict:
-    """Enrich a single company domain — tech stack, DNS, public data."""
-    from engine.audit import AuditLog
-    audit = AuditLog()
+def enrich_single_domain(domain: str, company_name: str | None = None) -> dict:
+    """Enrich a single company domain: liveness, website title and description, tech stack, public data.
 
-    result = {"domain": domain}
+    ``company_name`` is what Wikidata is searched for; without it the first part
+    of the domain is used. A Wikidata entry is used only when its official
+    website matches the domain.
+    """
+    domain = re.sub(r"^https?://", "", (domain or "").strip().lower()).split("/")[0]
+    domain = domain[4:] if domain.startswith("www.") else domain
+    result = {"domain": domain, "dns_alive": False, "status": None, "title": None, "description": None,
+              "tech_stack": [], "founded_year": None, "employee_count": None, "headquarters": None}
+    if not domain or "." not in domain:
+        result["status"] = "not a domain"
+        return result
 
-    # DNS check
-    dns_info = check_domain_dns(domain)
-    result["dns_alive"] = dns_info.get("alive", False)
+    liveness = check_domain_liveness(domain)
+    result["dns_alive"] = bool(liveness["dns_resolves"])
+    result["status"] = liveness["status"]
+    if liveness["status"] != "live":
+        return result
 
-    # Website parse
-    if dns_info.get("alive"):
-        web_info = parse_website(domain)
-        result["title"] = web_info.get("title")
-        result["description"] = web_info.get("description")
-        result["tech_stack"] = web_info.get("technologies", [])
-    else:
-        result["title"] = None
-        result["description"] = None
-        result["tech_stack"] = []
+    site = parse_website(domain)
+    result["title"] = site["title"]
+    result["description"] = site["description"]
+    result["tech_stack"] = site["tech_stack"]
 
-    # Wikidata
-    wiki_info = wikidata_company_lookup(domain.split(".")[0])
-    if wiki_info:
-        result["founded_year"] = wiki_info.get("founded")
-        result["employee_count"] = wiki_info.get("employees")
-        result["headquarters"] = wiki_info.get("headquarters")
+    wiki = query_wikidata(cols.text(company_name) or domain.split(".")[0], domain)
+    if wiki["verified"]:
+        result["founded_year"] = wiki["founded_year"]
+        result["employee_count"] = wiki["employee_count"]
+        result["headquarters"] = wiki["hq_location"]
+        result["wikidata_id"] = wiki["wikidata_id"]
 
     return result

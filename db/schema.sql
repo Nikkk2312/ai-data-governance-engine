@@ -1,4 +1,4 @@
--- AI-Ready Data Governance Engine — Database Schema
+-- AI-Ready Data Governance Engine: database schema
 -- Runs on first docker-compose up via init script
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";

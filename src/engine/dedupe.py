@@ -1,11 +1,64 @@
-"""Deduplication engine with blocking, exact match, and fuzzy matching."""
+"""Deduplication engine: blocking, exact match, fuzzy match, review queue, survivorship.
+
+How a duplicate is decided:
+
+1. Exact match on a strong key (the normalised email by default) is merged.
+2. Records that share a block (same email or same company domain) are compared
+   by contact name, with the company name as a second check.
+3. Similarity at or above ``auto_merge_threshold`` (92) is merged.
+4. Similarity between ``review_threshold`` (75) and the auto-merge line is the
+   gray zone. Those pairs are never merged silently: they go to the review
+   queue, or to the local LLM when one is switched on and reachable.
+5. When records are merged the most complete one survives (ties go to the most
+   recently modified), and any field it is missing is filled from the others.
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import Callable
 
 import pandas as pd
 from rapidfuzz import fuzz
+
+DEFAULT_AUTO_MERGE_THRESHOLD = 92
+DEFAULT_REVIEW_THRESHOLD = 75
+DEFAULT_DATE_FIELDS = ["last_modified", "updated_at", "modified_at", "created_at"]
+
+# Shared mailbox providers: two people with the same provider are not colleagues,
+# so the provider domain must never be used to group records for comparison.
+FREE_MAIL_DOMAINS = {
+    "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.uk", "yahoo.co.in", "hotmail.com",
+    "outlook.com", "live.com", "msn.com", "aol.com", "icloud.com", "me.com", "mac.com",
+    "proton.me", "protonmail.com", "gmx.com", "gmx.de", "mail.com", "zoho.com", "yandex.com",
+    "rediffmail.com", "qq.com", "163.com", "mailinator.com", "yopmail.com", "guerrillamail.com",
+    # profile links are not company domains either
+    "linkedin.com", "facebook.com", "twitter.com", "x.com", "instagram.com", "github.com",
+}
+
+# Above this size a block is split by the first letters of the name, to keep the
+# number of pair comparisons bounded on very large single-company lists.
+MAX_BLOCK_SIZE = 1000
+
+# Columns the engine adds. They are ignored when counting how complete a record is.
+_DERIVED_SUFFIXES = ("_normalized", "_canonical", "_clean", "_standardized", "_e164", "_type", "_valid")
+MERGED_COUNT_COLUMN = "merged_records"
+ALT_EMAILS_COLUMN = "alt_emails"
+
+
+def _is_filled(val) -> bool:
+    if val is None:
+        return False
+    try:
+        if pd.isna(val):
+            return False
+    except (TypeError, ValueError):
+        pass
+    return str(val).strip() != ""
+
+
+def _text(val) -> str:
+    return str(val).strip() if _is_filled(val) else ""
 
 
 def build_blocks(df: pd.DataFrame, blocking_keys: list[str]) -> dict[str, list[int]]:
@@ -16,13 +69,13 @@ def build_blocks(df: pd.DataFrame, blocking_keys: list[str]) -> dict[str, list[i
     """
     blocks: dict[str, list[int]] = defaultdict(list)
 
-    for idx, row in df.iterrows():
-        for key in blocking_keys:
-            if key in df.columns:
-                val = row.get(key)
-                if pd.notna(val) and str(val).strip():
-                    block_key = f"{key}::{str(val).strip().lower()}"
-                    blocks[block_key].append(idx)
+    for key in blocking_keys:
+        if key not in df.columns:
+            continue
+        for idx, val in df[key].items():
+            text = _text(val).lower()
+            if text and text not in FREE_MAIL_DOMAINS:
+                blocks[f"{key}::{text}"].append(idx)
 
     # Only keep blocks with 2+ records (potential duplicates)
     return {k: v for k, v in blocks.items() if len(v) > 1}
@@ -36,8 +89,12 @@ def find_exact_duplicates(df: pd.DataFrame, match_fields: list[str]) -> list[set
     for field in match_fields:
         if field not in df.columns:
             continue
-        groups = df[df[field].notna()].groupby(field).groups
-        for _, indices in groups.items():
+        keys = df[field].map(lambda v: _text(v).lower())
+        groups = defaultdict(list)
+        for idx, key in keys.items():
+            if key:
+                groups[key].append(idx)
+        for indices in groups.values():
             if len(indices) > 1:
                 cluster = set(indices) - seen
                 if len(cluster) > 1:
@@ -54,7 +111,12 @@ def find_fuzzy_duplicates(
     threshold: int = 85,
     algorithm: str = "token_sort_ratio",
 ) -> list[dict]:
-    """Find fuzzy duplicate pairs within blocks."""
+    """Find fuzzy duplicate pairs within blocks.
+
+    Every field in ``fuzzy_fields`` that exists is compared and the scores are
+    averaged. Kept for callers that want a plain field-by-field comparison;
+    :func:`deduplicate` uses the stricter name-first comparison below.
+    """
     scorer = getattr(fuzz, algorithm, fuzz.token_sort_ratio)
     pairs: list[dict] = []
     seen_pairs: set[tuple[int, int]] = set()
@@ -67,15 +129,14 @@ def find_fuzzy_duplicates(
                 if pair_key in seen_pairs:
                     continue
 
-                # Compute similarity across fuzzy fields
                 scores = []
                 for field in fuzzy_fields:
                     if field not in df.columns:
                         continue
-                    val_a = str(df.at[idx_a, field]) if pd.notna(df.at[idx_a, field]) else ""
-                    val_b = str(df.at[idx_b, field]) if pd.notna(df.at[idx_b, field]) else ""
+                    val_a = _text(df.at[idx_a, field])
+                    val_b = _text(df.at[idx_b, field])
                     if val_a and val_b:
-                        scores.append(scorer(val_a, val_b))
+                        scores.append(scorer(val_a.lower(), val_b.lower()))
 
                 if scores:
                     avg_score = sum(scores) / len(scores)
@@ -91,37 +152,246 @@ def find_fuzzy_duplicates(
     return pairs
 
 
-def merge_duplicates(df: pd.DataFrame, clusters: list[set[int]], strategy: str = "most_complete") -> pd.DataFrame:
+# ---------------------------------------------------------------------------
+# Column discovery
+# ---------------------------------------------------------------------------
+
+def _first_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
+    for name in candidates:
+        if name in df.columns:
+            return name
+    return None
+
+
+def _name_series(df: pd.DataFrame) -> pd.Series | None:
+    """Return one lower-cased 'first last' string per record, or None if the list has no names."""
+    lower = {c.lower(): c for c in df.columns}
+    first = lower.get("first_name") or lower.get("firstname") or lower.get("first")
+    last = lower.get("last_name") or lower.get("lastname") or lower.get("last") or lower.get("surname")
+    if first or last:
+        parts = []
+        for col in (first, last):
+            if col:
+                parts.append(df[col].map(_text))
+        combined = parts[0]
+        for extra in parts[1:]:
+            combined = combined + " " + extra
+        return combined.str.strip().str.lower()
+    for candidate in ("full_name", "fullname", "name", "contact_name", "contact"):
+        if candidate in lower:
+            return df[lower[candidate]].map(_text).str.lower()
+    return None
+
+
+def _company_series(df: pd.DataFrame, configured: list[str] | None = None) -> pd.Series | None:
+    candidates = [c for c in (configured or []) if c in df.columns]
+    if not candidates:
+        clean = [c for c in df.columns if c.endswith("_clean") and any(
+            k in c.lower() for k in ("company", "organization", "organisation", "account", "org"))]
+        raw = [c for c in df.columns if c.lower() in (
+            "company", "company_name", "organization", "organisation", "account", "account_name", "employer")]
+        candidates = clean or raw
+    if not candidates:
+        return None
+    return df[candidates[0]].map(_text).str.lower()
+
+
+def _domain_series(df: pd.DataFrame, email_col: str | None) -> pd.Series | None:
+    """Company domain per record: a canonical domain column, else the email's domain."""
+    canonical = [c for c in df.columns if c.endswith("_canonical")]
+    preferred = [c for c in canonical if "domain" in c.lower()] + [c for c in canonical if "domain" not in c.lower()]
+    domain = None
+    for col in preferred:
+        series = df[col].map(_text).str.lower()
+        domain = series if domain is None else domain.where(domain != "", series)
+    if email_col:
+        from_email = df[email_col].map(lambda v: _text(v).lower().rsplit("@", 1)[1] if "@" in _text(v) else "")
+        domain = from_email if domain is None else domain.where(domain != "", from_email)
+    return domain
+
+
+def _phone_series(df: pd.DataFrame) -> pd.Series | None:
+    """Last ten digits of each record's phone number, for comparing numbers written differently."""
+    from engine.columns import phone_columns
+
+    phone_cols = phone_columns(df)
+    if not phone_cols:
+        return None
+    col = f"{phone_cols[0]}_e164" if f"{phone_cols[0]}_e164" in df.columns else phone_cols[0]
+
+    def digits(value) -> str:
+        text_value = _text(value)
+        if text_value.endswith(".0"):
+            text_value = text_value[:-2]
+        only = "".join(ch for ch in text_value if ch.isdigit())
+        return only[-10:] if len(only) >= 7 else ""
+
+    primary = df[col].map(digits)
+    if col != phone_cols[0]:
+        primary = primary.where(primary != "", df[phone_cols[0]].map(digits))
+    return primary
+
+
+def _email_column(df: pd.DataFrame, exact_fields: list[str]) -> str | None:
+    for field in exact_fields:
+        if field in df.columns and "email" in field.lower():
+            return field
+    normalized = [c for c in df.columns if "email" in c.lower() and c.endswith("_normalized")]
+    if normalized:
+        return normalized[0]
+    return _first_column(df, ["email", "Email", "email_address", "work_email"])
+
+
+# ---------------------------------------------------------------------------
+# Survivorship
+# ---------------------------------------------------------------------------
+
+def _data_columns(df: pd.DataFrame) -> list[str]:
+    """Columns that came with the data (not the ones this engine added)."""
+    return [c for c in df.columns
+            if not c.endswith(_DERIVED_SUFFIXES) and c not in (MERGED_COUNT_COLUMN, ALT_EMAILS_COLUMN)]
+
+
+def _record_dates(df: pd.DataFrame, date_fields: list[str]) -> pd.Series:
+    dates = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+    for field in date_fields:
+        if field in df.columns:
+            parsed = pd.to_datetime(df[field], errors="coerce", utc=True, format="mixed").dt.tz_localize(None)
+            dates = dates.fillna(parsed)
+    return dates
+
+
+def _rank_cluster(df: pd.DataFrame, cluster: list[int], strategy: str,
+                  completeness: pd.Series, dates: pd.Series) -> list[int]:
+    """Order a cluster best-first. The first index is the survivor."""
+    def sort_key(idx):
+        date = dates.at[idx]
+        date_rank = date.value if pd.notna(date) else -1
+        filled = int(completeness.at[idx])
+        if strategy == "most_recent":
+            return (-date_rank, -filled, idx)
+        return (-filled, -date_rank, idx)
+
+    return sorted(cluster, key=sort_key)
+
+
+def merge_duplicates(
+    df: pd.DataFrame,
+    clusters: list[set[int]],
+    strategy: str = "most_complete",
+    date_fields: list[str] | None = None,
+    audit=None,
+    email_col: str | None = None,
+) -> pd.DataFrame:
     """Merge duplicate clusters using survivorship rules.
 
     Strategies:
-    - most_complete: Keep the record with most non-null fields as the survivor.
-    - most_recent: Keep the most recently modified record (requires date field).
+    - most_complete: the record with the most filled fields survives (ties: most recent).
+    - most_recent: the most recently modified record survives (ties: most complete).
+
+    Whichever record survives, every field it is missing is filled from the
+    other records in its cluster, so merging never throws information away.
+    Overlapping clusters are joined first (A=B and B=C means A=B=C).
     """
+    merged, _ = _merge_clusters(df, clusters, strategy, date_fields, audit, email_col)
+    return merged
+
+
+def _merge_clusters(
+    df: pd.DataFrame,
+    clusters: list[set[int]],
+    strategy: str = "most_complete",
+    date_fields: list[str] | None = None,
+    audit=None,
+    email_col: str | None = None,
+) -> tuple[pd.DataFrame, int]:
+    """Merge clusters. Returns the merged frame and how many empty fields were filled."""
+    df = df.copy()
+    merged_groups = _union_clusters(clusters)
+    if MERGED_COUNT_COLUMN not in df.columns:
+        df[MERGED_COUNT_COLUMN] = 1
+    df[MERGED_COUNT_COLUMN] = pd.to_numeric(df[MERGED_COUNT_COLUMN], errors="coerce").fillna(1).astype(int)
+
+    if not merged_groups:
+        return df.reset_index(drop=True), 0
+
+    data_cols = _data_columns(df)
+    completeness = df[data_cols].apply(lambda col: col.map(_is_filled)).sum(axis=1)
+    dates = _record_dates(df, date_fields or DEFAULT_DATE_FIELDS)
     rows_to_drop: set[int] = set()
+    fills = 0
+    alt_emails: dict[int, list[str]] = {}
+
+    for cluster in merged_groups:
+        ranked = _rank_cluster(df, sorted(cluster), strategy, completeness, dates)
+        survivor, others = ranked[0], ranked[1:]
+
+        for col in df.columns:
+            if col in (MERGED_COUNT_COLUMN, ALT_EMAILS_COLUMN):
+                continue
+            if _is_filled(df.at[survivor, col]):
+                continue
+            for other in others:
+                value = df.at[other, col]
+                if _is_filled(value):
+                    df.at[survivor, col] = value
+                    fills += 1
+                    if audit is not None:
+                        audit.log_merge(survivor, col, None, value)
+                    break
+
+        if email_col and email_col in df.columns:
+            kept = _text(df.at[survivor, email_col]).lower()
+            extras = []
+            for other in others:
+                other_email = _text(df.at[other, email_col]).lower()
+                if other_email and other_email != kept and other_email not in extras:
+                    extras.append(other_email)
+            if extras:
+                alt_emails[survivor] = extras
+
+        df.at[survivor, MERGED_COUNT_COLUMN] = int(df.loc[ranked, MERGED_COUNT_COLUMN].sum())
+        rows_to_drop.update(others)
+
+    if alt_emails:
+        if ALT_EMAILS_COLUMN not in df.columns:
+            df[ALT_EMAILS_COLUMN] = None
+        df[ALT_EMAILS_COLUMN] = df[ALT_EMAILS_COLUMN].astype(object)
+        for idx, extras in alt_emails.items():
+            existing = [e for e in _text(df.at[idx, ALT_EMAILS_COLUMN]).split("; ") if e]
+            df.at[idx, ALT_EMAILS_COLUMN] = "; ".join(dict.fromkeys(existing + extras))
+
+    return df.drop(index=list(rows_to_drop)).reset_index(drop=True), fills
+
+
+def _union_clusters(clusters: list[set[int]]) -> list[set[int]]:
+    """Join clusters that share a record (union-find)."""
+    parent: dict[int, int] = {}
+
+    def find(x: int) -> int:
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
 
     for cluster in clusters:
-        if len(cluster) < 2:
+        members = list(cluster)
+        if len(members) < 2:
             continue
+        root = find(members[0])
+        for member in members[1:]:
+            parent[find(member)] = root
 
-        cluster_list = sorted(cluster)
+    groups: dict[int, set[int]] = defaultdict(set)
+    for member in parent:
+        groups[find(member)].add(member)
+    return [g for g in groups.values() if len(g) > 1]
 
-        if strategy == "most_complete":
-            # Score by non-null field count
-            completeness = {
-                idx: df.loc[idx].notna().sum() for idx in cluster_list
-            }
-            survivor = max(completeness, key=completeness.get)
-        else:
-            survivor = cluster_list[0]
 
-        # Mark non-survivors for removal
-        for idx in cluster_list:
-            if idx != survivor:
-                rows_to_drop.add(idx)
-
-    return df.drop(index=list(rows_to_drop)).reset_index(drop=True)
-
+# ---------------------------------------------------------------------------
+# Lead-to-account matching and cross-object checks
+# ---------------------------------------------------------------------------
 
 def lead_to_account_match(
     leads_df: pd.DataFrame,
@@ -132,36 +402,52 @@ def lead_to_account_match(
 ) -> pd.DataFrame:
     """Match leads to accounts by domain and fuzzy company name.
 
-    If accounts_df is None, auto-generate account groupings from the leads.
+    If accounts_df is None, auto-generate account groupings from the leads:
+    leads that share a company domain get the same account id. Leads with no
+    domain fall back to the cleaned company name. Free mailbox domains
+    (gmail.com and similar) are never used as an account.
     """
-    leads = leads_df.copy()
+    leads = leads_df.copy().reset_index(drop=True)
     leads["account_id"] = None
     leads["account_match_method"] = None
     leads["account_match_score"] = None
 
-    if accounts_df is not None:
-        # Match against provided accounts
-        for idx, row in leads.iterrows():
-            domain = row.get(domain_field)
-            company = row.get(company_field)
+    if domain_field not in leads.columns:
+        fallback = [c for c in leads.columns if c.endswith("_canonical")]
+        if fallback:
+            domain_field = fallback[0]
+    if company_field not in leads.columns:
+        fallback = [c for c in leads.columns if c.endswith("_clean") and "company" in c.lower()]
+        if fallback:
+            company_field = fallback[0]
 
-            # Domain exact match
-            if pd.notna(domain) and domain_field in accounts_df.columns:
-                matches = accounts_df[accounts_df[domain_field] == domain]
+    def _domain(row) -> str:
+        value = _text(row.get(domain_field)).lower() if domain_field in row.index else ""
+        return "" if value in FREE_MAIL_DOMAINS else value
+
+    def _company(row) -> str:
+        return _text(row.get(company_field)) if company_field in row.index else ""
+
+    if accounts_df is not None:
+        for idx, row in leads.iterrows():
+            domain = _domain(row)
+            company = _company(row)
+
+            if domain and domain_field in accounts_df.columns:
+                matches = accounts_df[accounts_df[domain_field].map(lambda v: _text(v).lower()) == domain]
                 if len(matches) > 0:
                     leads.at[idx, "account_id"] = str(matches.index[0])
                     leads.at[idx, "account_match_method"] = "domain_exact"
                     leads.at[idx, "account_match_score"] = 100.0
                     continue
 
-            # Fuzzy company match
-            if pd.notna(company) and company_field in accounts_df.columns:
+            if company and company_field in accounts_df.columns:
                 best_score = 0
                 best_idx = None
                 for aidx, arow in accounts_df.iterrows():
-                    acompany = arow.get(company_field)
-                    if pd.notna(acompany):
-                        score = fuzz.token_sort_ratio(str(company), str(acompany))
+                    acompany = _text(arow.get(company_field))
+                    if acompany:
+                        score = fuzz.token_sort_ratio(company.lower(), acompany.lower())
                         if score > best_score and score >= threshold:
                             best_score = score
                             best_idx = aidx
@@ -171,26 +457,51 @@ def lead_to_account_match(
                     leads.at[idx, "account_match_method"] = "company_fuzzy"
                     leads.at[idx, "account_match_score"] = float(best_score)
     else:
-        # Auto-generate accounts from leads by grouping on domain
-        account_map = {}
-        account_counter = 0
+        account_by_domain: dict[str, str] = {}
+        account_names: dict[str, str] = {}
+        counter = 0
+
+        def _new_account() -> str:
+            nonlocal counter
+            counter += 1
+            return f"ACCT-{counter:04d}"
 
         for idx, row in leads.iterrows():
-            domain = row.get(domain_field)
-            company = row.get(company_field)
+            domain = _domain(row)
+            company = _company(row).lower()
 
-            key = str(domain).lower() if pd.notna(domain) else None
-
-            if key and key in account_map:
-                leads.at[idx, "account_id"] = account_map[key]
+            if domain:
+                if domain not in account_by_domain:
+                    account_by_domain[domain] = _new_account()
+                    if company:
+                        account_names.setdefault(company, account_by_domain[domain])
+                leads.at[idx, "account_id"] = account_by_domain[domain]
                 leads.at[idx, "account_match_method"] = "domain_group"
                 leads.at[idx, "account_match_score"] = 100.0
-            elif key:
-                account_counter += 1
-                acct_id = f"ACCT-{account_counter:04d}"
-                account_map[key] = acct_id
-                leads.at[idx, "account_id"] = acct_id
-                leads.at[idx, "account_match_method"] = "domain_group"
+                continue
+
+            if not company:
+                continue
+
+            if company in account_names:
+                leads.at[idx, "account_id"] = account_names[company]
+                leads.at[idx, "account_match_method"] = "company_exact"
+                leads.at[idx, "account_match_score"] = 100.0
+                continue
+
+            best_score, best_name = 0, None
+            for known in account_names:
+                score = fuzz.token_sort_ratio(company, known)
+                if score > best_score:
+                    best_score, best_name = score, known
+            if best_name is not None and best_score >= threshold:
+                leads.at[idx, "account_id"] = account_names[best_name]
+                leads.at[idx, "account_match_method"] = "company_fuzzy"
+                leads.at[idx, "account_match_score"] = float(best_score)
+            else:
+                account_names[company] = _new_account()
+                leads.at[idx, "account_id"] = account_names[company]
+                leads.at[idx, "account_match_method"] = "company_group"
                 leads.at[idx, "account_match_score"] = 100.0
 
     return leads
@@ -203,7 +514,6 @@ def cross_object_dedupe(
 ) -> list[dict]:
     """Find potential duplicate records across different object types or sources."""
     pairs = []
-    seen = set()
 
     source_col = None
     for col in df.columns:
@@ -211,76 +521,226 @@ def cross_object_dedupe(
             source_col = col
             break
 
+    fields = [f for f in match_fields if f in df.columns]
+    if not fields:
+        return pairs
+    values = {f: df[f].map(lambda v: _text(v).lower()).tolist() for f in fields}
+
     for i in range(len(df)):
         for j in range(i + 1, min(i + 100, len(df))):  # Limit comparisons
-            pair_key = (i, j)
-            if pair_key in seen:
-                continue
-
             scores = []
-            for field in match_fields:
-                if field not in df.columns:
-                    continue
-                val_a = str(df.iloc[i][field]) if pd.notna(df.iloc[i][field]) else ""
-                val_b = str(df.iloc[j][field]) if pd.notna(df.iloc[j][field]) else ""
+            for field in fields:
+                val_a, val_b = values[field][i], values[field][j]
                 if val_a and val_b:
                     scores.append(fuzz.token_sort_ratio(val_a, val_b))
 
             if scores:
                 avg = sum(scores) / len(scores)
                 if avg >= threshold:
-                    seen.add(pair_key)
                     pair_info = {
                         "record_a": i,
                         "record_b": j,
                         "similarity": round(avg, 2),
                     }
                     if source_col:
-                        pair_info["source_a"] = df.iloc[i].get(source_col)
-                        pair_info["source_b"] = df.iloc[j].get(source_col)
+                        pair_info["source_a"] = _text(df.iloc[i][source_col]) or None
+                        pair_info["source_b"] = _text(df.iloc[j][source_col]) or None
                     pairs.append(pair_info)
 
     return pairs
 
 
-def deduplicate(df: pd.DataFrame, config: dict) -> tuple[pd.DataFrame, dict]:
-    """Run the full deduplication pipeline. Returns cleaned df and stats."""
-    dedup_cfg = config.get("deduplication", {})
-    blocking_keys = dedup_cfg.get("blocking_keys", ["email_normalized"])
-    exact_fields = dedup_cfg.get("exact_match_fields", ["email_normalized"])
-    fuzzy_cfg = dedup_cfg.get("fuzzy", {})
-    strategy = dedup_cfg.get("survivorship", {}).get("strategy", "most_complete")
+# ---------------------------------------------------------------------------
+# Full pipeline
+# ---------------------------------------------------------------------------
 
+def _pair_similarity(name_a: str, name_b: str, company_a: str, company_b: str,
+                     has_names: bool, scorer) -> float | None:
+    """Similarity of two records, or None when there is not enough to compare."""
+    company_score = scorer(company_a, company_b) if company_a and company_b else None
+    if has_names:
+        if not name_a or not name_b:
+            return None  # cannot tell two people apart without both names
+        name_score = scorer(name_a, name_b)
+        if company_score is not None and company_score < 80:
+            return (name_score + company_score) / 2
+        return name_score
+    return company_score
+
+
+def _split_large_blocks(blocks: dict[str, list[int]], key: pd.Series | None) -> list[list[int]]:
+    """Yield blocks, splitting any oversized one by the first two letters of ``key``."""
+    result: list[list[int]] = []
+    for indices in blocks.values():
+        if len(indices) <= MAX_BLOCK_SIZE or key is None:
+            result.append(indices)
+            continue
+        parts: dict[str, list[int]] = defaultdict(list)
+        for idx in indices:
+            parts[str(key.at[idx])[:2]].append(idx)
+        result.extend(part for part in parts.values() if len(part) > 1)
+    return result
+
+
+def _display_record(df: pd.DataFrame, idx: int, fields: list[str]) -> dict:
+    return {f: _text(df.at[idx, f]) for f in fields if f in df.columns and _text(df.at[idx, f])}
+
+
+def deduplicate(
+    df: pd.DataFrame,
+    config: dict,
+    audit=None,
+    adjudicator: Callable[[dict, dict], dict] | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Run the full deduplication pipeline. Returns the cleaned frame and stats.
+
+    ``adjudicator`` is an optional function (record_a, record_b) -> {"same": bool
+    or None, "confidence": float, "reason": str}. It is asked about gray-zone
+    pairs only. Without it, or when it cannot decide, the pair goes to the
+    review queue in ``stats["review_queue"]`` and both records are kept.
+    """
+    dedup_cfg = (config or {}).get("deduplication", {}) or {}
+    exact_fields = dedup_cfg.get("exact_match_fields", ["email_normalized"])
+    fuzzy_cfg = dedup_cfg.get("fuzzy", {}) or {}
+    survivorship = dedup_cfg.get("survivorship", {}) or {}
+    strategy = survivorship.get("strategy", "most_complete")
+    date_fields = survivorship.get("date_fields", DEFAULT_DATE_FIELDS)
+    auto_threshold = float(fuzzy_cfg.get("auto_merge_threshold", DEFAULT_AUTO_MERGE_THRESHOLD))
+    review_threshold = float(fuzzy_cfg.get("review_threshold", DEFAULT_REVIEW_THRESHOLD))
+    review_threshold = min(review_threshold, auto_threshold)
+    scorer = getattr(fuzz, fuzzy_cfg.get("algorithm", "token_sort_ratio"), fuzz.token_sort_ratio)
+    min_llm_confidence = float(fuzzy_cfg.get("llm_min_confidence", 0.8))
+
+    df = df.reset_index(drop=True)
     stats = {
         "records_before": len(df),
         "exact_duplicate_clusters": 0,
         "fuzzy_duplicate_pairs": 0,
+        "fuzzy_auto_merged": 0,
+        "fuzzy_sent_to_review": 0,
+        "llm_merged": 0,
         "records_merged": 0,
+        "fields_filled_from_duplicates": 0,
+        "review_queue": [],
+        "auto_merge_threshold": auto_threshold,
+        "review_threshold": review_threshold,
     }
+    if df.empty:
+        stats["records_after"] = 0
+        return df, stats
 
-    # Phase 1: Exact dedup
-    exact_clusters = find_exact_duplicates(df, exact_fields)
-    stats["exact_duplicate_clusters"] = len(exact_clusters)
+    # Exact fields fall back to the raw email when the list has not been normalised yet
+    email_col = _email_column(df, exact_fields)
+    usable_exact = [f for f in exact_fields if f in df.columns]
+    if not usable_exact and email_col:
+        usable_exact = [email_col]
 
-    # Phase 2: Fuzzy dedup within blocks
-    fuzzy_pairs = []
+    # Phase 1: exact duplicates
+    clusters = find_exact_duplicates(df, usable_exact)
+    stats["exact_duplicate_clusters"] = len(clusters)
+    exact_pairs = {frozenset((a, b)) for c in clusters for a in c for b in c if a != b}
+
+    # Phase 2: fuzzy duplicates inside blocks
+    review_pairs: list[dict] = []
     if fuzzy_cfg.get("enabled", True):
-        blocks = build_blocks(df, blocking_keys)
-        fuzzy_fields = fuzzy_cfg.get("fields", ["company_name_clean"])
-        threshold = fuzzy_cfg.get("threshold", 85)
-        algorithm = fuzzy_cfg.get("algorithm", "token_sort_ratio")
+        names = _name_series(df)
+        companies = _company_series(df, fuzzy_cfg.get("company_fields"))
+        has_names = names is not None and bool((names != "").any())
+        domain = _domain_series(df, email_col)
+        emails = df[email_col].map(lambda v: _text(v).lower()) if email_col else None
+        phones = _phone_series(df)
 
-        fuzzy_pairs = find_fuzzy_duplicates(df, blocks, fuzzy_fields, threshold, algorithm)
-        stats["fuzzy_duplicate_pairs"] = len(fuzzy_pairs)
+        block_frame = pd.DataFrame(index=df.index)
+        if email_col:
+            block_frame["email"] = df[email_col].map(lambda v: _text(v).lower())
+        if domain is not None:
+            block_frame["domain"] = domain
+        if not has_names and companies is not None and domain is None:
+            block_frame["company"] = companies
+        blocks = build_blocks(block_frame, list(block_frame.columns))
 
-        # Convert fuzzy pairs to clusters
-        for pair in fuzzy_pairs:
-            exact_clusters.append({pair["record_a"], pair["record_b"]})
+        seen: set[frozenset] = set()
+        display_fields = [c for c in _data_columns(df)][:12]
+        sort_key = names if has_names else companies
+        for indices in _split_large_blocks(blocks, sort_key):
+            for i in range(len(indices)):
+                for j in range(i + 1, len(indices)):
+                    a, b = indices[i], indices[j]
+                    key = frozenset((a, b))
+                    if key in seen or key in exact_pairs:
+                        continue
+                    seen.add(key)
+                    similarity = _pair_similarity(
+                        names.at[a] if names is not None else "",
+                        names.at[b] if names is not None else "",
+                        companies.at[a] if companies is not None else "",
+                        companies.at[b] if companies is not None else "",
+                        has_names, scorer,
+                    )
+                    if similarity is None or similarity < review_threshold:
+                        continue
+                    stats["fuzzy_duplicate_pairs"] += 1
 
-    # Merge
+                    # Two different email addresses usually mean two mailboxes. Names alone
+                    # are then not enough to merge without asking: a shared phone number is.
+                    emails_differ = bool(emails is not None and emails.at[a] and emails.at[b]
+                                         and emails.at[a] != emails.at[b])
+                    same_phone = bool(phones is not None and phones.at[a] and phones.at[a] == phones.at[b])
+                    held_back = emails_differ and not same_phone
+
+                    if similarity >= auto_threshold and not held_back:
+                        clusters.append({a, b})
+                        stats["fuzzy_auto_merged"] += 1
+                        continue
+
+                    # Gray zone: ask the adjudicator if there is one, else queue for review
+                    record_a = _display_record(df, a, display_fields)
+                    record_b = _display_record(df, b, display_fields)
+                    decision = None
+                    if adjudicator is not None:
+                        try:
+                            decision = adjudicator(record_a, record_b)
+                        except Exception as exc:  # the LLM must never break the pipeline
+                            decision = {"same": None, "confidence": 0.0, "reason": f"adjudicator error: {exc}"}
+                    if decision and decision.get("same") is True and \
+                            float(decision.get("confidence") or 0) >= min_llm_confidence:
+                        clusters.append({a, b})
+                        stats["llm_merged"] += 1
+                        continue
+                    if decision and decision.get("same") is False and \
+                            float(decision.get("confidence") or 0) >= min_llm_confidence:
+                        continue
+                    review_pairs.append({
+                        "_a": a,
+                        "_b": b,
+                        "record_a": record_a,
+                        "record_b": record_b,
+                        "similarity": round(float(similarity), 1),
+                        "reason": (
+                            "names match but the email addresses differ" if similarity >= auto_threshold
+                            else "similar names, below the auto-merge line"
+                        ) + (f" (model note: {decision['reason']})"
+                             if decision and decision.get("same") is not None and decision.get("reason") else ""),
+                    })
+
+    # A gray-zone pair needs no review if its two records end up merged anyway
+    group_of = {}
+    for number, group in enumerate(_union_clusters(clusters)):
+        for member in group:
+            group_of[member] = number
+    review_pairs = [
+        {k: v for k, v in pair.items() if not k.startswith("_")}
+        for pair in review_pairs
+        if group_of.get(pair["_a"]) is None or group_of.get(pair["_a"]) != group_of.get(pair["_b"])
+    ]
+
+    # Phase 3: merge
     records_before = len(df)
-    df = merge_duplicates(df, exact_clusters, strategy)
+    df, fills = _merge_clusters(df, clusters, strategy, date_fields, audit=audit, email_col=email_col)
+    stats["fields_filled_from_duplicates"] = fills
     stats["records_merged"] = records_before - len(df)
     stats["records_after"] = len(df)
+    stats["fuzzy_sent_to_review"] = len(review_pairs)
+    stats["review_queue"] = review_pairs
 
     return df, stats

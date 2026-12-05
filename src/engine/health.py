@@ -1,116 +1,134 @@
-"""Data health score — single-number database quality assessment with trend tracking."""
+"""Data health score: one 0-100 number for a list, with the parts it is made of.
+
+A part that has not been measured is reported as ``None`` and listed under
+``not_measured``. It is left out of the overall score (the other weights are
+scaled up to fill the gap) instead of being given a made-up default.
+"""
 
 from __future__ import annotations
 
 import pandas as pd
+
+from engine import columns as cols
+
+WEIGHTS = {
+    "completeness": 0.25,
+    "validity": 0.25,
+    "uniqueness": 0.20,
+    "freshness": 0.15,
+    "compliance": 0.15,
+}
+FRESH_DAYS = 90
+
+_HOW_TO_MEASURE = {
+    "validity": "run Validate (emails) or Phone",
+    "uniqueness": "needs an email or phone column",
+    "freshness": "needs a last-modified or created date column",
+    "compliance": "run the Compliance scan",
+    "completeness": "needs at least one data column",
+}
+
+
+def _is_true(value) -> bool:
+    return value is True or str(value).strip().lower() == "true"
 
 
 def compute_health_score(df: pd.DataFrame, validation_results: dict = None, compliance_report: dict = None) -> dict:
     """Compute a single 0-100 data health score with dimensional breakdown.
 
     Components:
-    - Completeness (25%): Average fill rate across all columns
-    - Validity (25%): Percentage of values passing format rules
-    - Uniqueness (20%): Inverse duplicate rate
-    - Freshness (15%): Percentage of records not stale
+    - Completeness (25%): Average fill rate across the columns that came with the data
+    - Validity (25%): Share of checked emails and phone numbers that passed
+    - Uniqueness (20%): Inverse duplicate rate on email and phone
+    - Freshness (15%): Share of records touched in the last 90 days
     - Compliance (15%): Inverse of compliance risk score
     """
-    scores = {}
+    scores: dict = {}
     total = len(df)
 
-    # 1. Completeness — average fill rate
-    fill_rates = []
-    for col in df.columns:
-        # Skip computed/metadata columns
-        if any(k in col.lower() for k in ["_normalized", "_canonical", "_clean", "_e164",
-               "tier", "composite", "completeness", "consistency", "connectedness",
-               "currentness", "icp_", "gdpr_", "ccpa_", "decay_", "email_category",
-               "deliverability", "is_role", "is_disposable", "has_mx", "seniority",
-               "business_function", "phone_type", "phone_valid"]):
-            continue
-        filled = df[col].notna().sum()
-        fill_rates.append(filled / total if total > 0 else 0)
-
-    completeness = sum(fill_rates) / len(fill_rates) * 100 if fill_rates else 0
-    scores["completeness"] = round(completeness, 1)
-
-    # 2. Validity — from validation results or basic checks
-    if validation_results and "overall_score" in validation_results:
-        validity = validation_results["overall_score"]
+    # 1. Completeness: average fill rate over source columns
+    source = [c for c in cols.source_columns(df) if not str(c).startswith(("icp_", "gdpr_", "ccpa_", "decay_"))
+              and c != "score_reasons"]
+    if total and source:
+        fill_rates = [df[c].map(cols.is_filled).sum() / total for c in source]
+        scores["completeness"] = round(float(sum(fill_rates) / len(fill_rates) * 100), 1)
     else:
-        # Quick validity: check email format, phone format
-        valid_checks = 0
-        valid_pass = 0
+        scores["completeness"] = None
+
+    # 2. Validity: from validation rules when given, else from the email and phone checks
+    validity = None
+    if validation_results and validation_results.get("overall_score") is not None:
+        validity = float(validation_results["overall_score"])
+    else:
+        checked = 0
+        passed = 0
+        if "email_category" in df.columns:
+            categories = df["email_category"].map(lambda v: cols.text(v).lower())
+            has_email = categories[(categories != "") & (categories != "missing")]
+            checked += len(has_email)
+            passed += int((~has_email.isin(["invalid", "disposable"])).sum())
         for col in df.columns:
-            if "email_category" in col.lower():
-                valid_checks += total
-                # Count "valid" and "unknown"/"unverified" as passing (only "invalid"/"disposable" fail)
-                valid_pass += int((~df[col].isin(["invalid", "disposable"])).sum())
-            elif "phone_valid" in col.lower():
-                valid_checks += total
-                # Handle both bool and object dtypes
-                valid_pass += int(df[col].apply(lambda x: x is True or str(x).lower() == "true").sum())
+            if str(col).lower().endswith("_valid") and "phone" in str(col).lower():
+                answered = df[col][df[col].map(cols.is_filled)]
+                checked += len(answered)
+                passed += int(answered.map(_is_true).sum())
+        if checked:
+            validity = passed / checked * 100
+    scores["validity"] = round(float(validity), 1) if validity is not None else None
 
-        validity = (valid_pass / valid_checks * 100) if valid_checks > 0 else 85  # Default high if no validation run yet
+    # 3. Uniqueness: duplicate values in identity fields only (email, phone).
+    # Domains are left out: many people share one company domain.
+    key_fields = []
+    email_col = cols.primary_email_column(df)
+    if email_col:
+        key_fields.append(email_col)
+    for col in cols.phone_columns(df):
+        key_fields.append(f"{col}_e164" if f"{col}_e164" in df.columns else col)
 
-    scores["validity"] = round(validity, 1)
-
-    # 3. Uniqueness — check for duplicate values in identity fields only
-    # Only check columns that should be truly unique per record (email, phone)
-    # Exclude domain columns since multiple people can share a company domain
-    key_fields = [c for c in df.columns if c.lower() in ("email", "email_normalized", "phone", "phone_e164")]
-
-    dup_rates = []
+    unique_rates = []
     for col in key_fields:
-        non_null = df[col].dropna()
-        non_null = non_null[non_null.astype(str).str.strip() != ""]
-        if len(non_null) > 0:
-            dup_rate = non_null.duplicated().sum() / len(non_null)
-            dup_rates.append(1 - dup_rate)
+        values = df[col].map(lambda v: cols.text(v).lower())
+        values = values[values != ""]
+        if len(values) > 0:
+            unique_rates.append(1 - values.duplicated().sum() / len(values))
+    scores["uniqueness"] = round(float(sum(unique_rates) / len(unique_rates) * 100), 1) if unique_rates else None
 
-    uniqueness = (sum(dup_rates) / len(dup_rates) * 100) if dup_rates else 95
-    scores["uniqueness"] = round(uniqueness, 1)
-
-    # 4. Freshness — from decay monitoring
-    if "decay_risk" in df.columns:
-        non_stale = df[df["decay_risk"].isin(["low", "medium"])].shape[0]
-        freshness = (non_stale / total * 100) if total > 0 else 50
-    elif any("last_modified" in c.lower() or "created_at" in c.lower() for c in df.columns):
-        date_cols = [c for c in df.columns if "last_modified" in c.lower() or "created_at" in c.lower()]
-        if date_cols:
-            try:
-                dates = pd.to_datetime(df[date_cols[0]], errors="coerce")
+    # 4. Freshness: from decay monitoring, else straight from the date column
+    freshness = None
+    if total and "decay_risk" in df.columns:
+        freshness = df["decay_risk"].isin(["low", "medium"]).sum() / total * 100
+    elif total:
+        date_col = cols.date_column(df)
+        if date_col:
+            dates = cols.parse_dates(df[date_col])
+            if dates.notna().any():
                 days_old = (pd.Timestamp.now() - dates).dt.days
-                fresh = (days_old < 90).sum()
-                freshness = (fresh / total * 100) if total > 0 else 50
-            except Exception:
-                freshness = 50
-        else:
-            freshness = 50
-    else:
-        freshness = 50  # Unknown
-
-    scores["freshness"] = round(freshness, 1)
+                freshness = (days_old < FRESH_DAYS).sum() / total * 100
+    scores["freshness"] = round(float(freshness), 1) if freshness is not None else None
 
     # 5. Compliance
-    if compliance_report and "compliance_risk_score" in compliance_report:
-        compliance = max(0, 100 - compliance_report["compliance_risk_score"])
+    if compliance_report and compliance_report.get("compliance_risk_score") is not None:
+        scores["compliance"] = round(max(0.0, 100 - float(compliance_report["compliance_risk_score"])), 1)
     else:
-        compliance = 85  # Default safe
+        scores["compliance"] = None
 
-    scores["compliance"] = round(compliance, 1)
+    measured = [k for k in WEIGHTS if scores[k] is not None]
+    not_measured = [k for k in WEIGHTS if scores[k] is None]
+    scores["measured"] = measured
+    scores["not_measured"] = {k: _HOW_TO_MEASURE[k] for k in not_measured}
 
-    # Weighted composite
-    weights = {
-        "completeness": 0.25,
-        "validity": 0.25,
-        "uniqueness": 0.20,
-        "freshness": 0.15,
-        "compliance": 0.15,
-    }
+    if not total or not measured:
+        scores["overall"] = 0.0
+        scores["grade"] = "N/A"
+        scores["issues"] = [{"severity": "high", "dimension": "completeness",
+                             "message": "No records to score" if not total else "Nothing could be measured"}]
+        scores["issue_count"] = 1
+        return scores
 
-    composite = sum(scores[k] * weights[k] for k in weights)
-    scores["overall"] = round(composite, 1)
+    # Weighted composite over the parts that were measured
+    weight_sum = sum(WEIGHTS[k] for k in measured)
+    composite = sum(scores[k] * WEIGHTS[k] for k in measured) / weight_sum
+    scores["overall"] = round(float(composite), 1)
 
     # Grade
     if composite >= 90:
@@ -126,15 +144,15 @@ def compute_health_score(df: pd.DataFrame, validation_results: dict = None, comp
 
     # Issue summary
     issues = []
-    if scores["completeness"] < 70:
+    if scores["completeness"] is not None and scores["completeness"] < 70:
         issues.append({"severity": "high", "message": f"Low data completeness ({scores['completeness']}%)", "dimension": "completeness"})
-    if scores["validity"] < 70:
-        issues.append({"severity": "high", "message": f"Many invalid records ({100-scores['validity']:.0f}% failing)", "dimension": "validity"})
-    if scores["uniqueness"] < 85:
+    if scores["validity"] is not None and scores["validity"] < 70:
+        issues.append({"severity": "high", "message": f"Many invalid values ({100-scores['validity']:.0f}% of checked emails and phones failing)", "dimension": "validity"})
+    if scores["uniqueness"] is not None and scores["uniqueness"] < 85:
         issues.append({"severity": "medium", "message": f"Duplicate records detected ({100-scores['uniqueness']:.0f}% duplicates)", "dimension": "uniqueness"})
-    if scores["freshness"] < 60:
-        issues.append({"severity": "medium", "message": f"Stale data ({100-scores['freshness']:.0f}% records older than 90 days)", "dimension": "freshness"})
-    if scores["compliance"] < 70:
+    if scores["freshness"] is not None and scores["freshness"] < 60:
+        issues.append({"severity": "medium", "message": f"Stale data ({100-scores['freshness']:.0f}% records older than {FRESH_DAYS} days)", "dimension": "freshness"})
+    if scores["compliance"] is not None and scores["compliance"] < 70:
         issues.append({"severity": "high", "message": f"Compliance risks detected (risk score: {100-scores['compliance']:.0f})", "dimension": "compliance"})
 
     scores["issues"] = issues

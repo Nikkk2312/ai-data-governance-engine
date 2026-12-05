@@ -1,12 +1,64 @@
-"""HTML Dashboard Generator — creates an interactive local dashboard for the pipeline results."""
+"""HTML dashboard generator: writes one standalone local HTML page with the pipeline results.
+
+Every value that comes from the data (cell values, column names, category
+names, numbers from the report dicts) is HTML-escaped before it goes into
+the page. A number that cannot be worked out, such as an average over an
+empty list, is shown as "n/a".
+"""
 
 from __future__ import annotations
 
-import json
-from datetime import datetime, timezone
+import html
+import math
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
+
+
+def _esc(value) -> str:
+    """Text made safe for HTML. Everything that comes from the data goes through this."""
+    return html.escape(str(value), quote=True)
+
+
+def _number(value) -> float | None:
+    """The value as a finite float, or None when it is missing or not a number."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _mean(series: pd.Series) -> float | None:
+    """Average of a column, or None when there is nothing to average."""
+    number = _number(pd.to_numeric(series, errors="coerce").mean())
+    return None if number is None else round(number, 3)
+
+
+def _percent_text(fraction, digits: int = 0) -> str:
+    """A 0 to 1 fraction as "85%" or "85.2%", or "n/a"."""
+    number = _number(fraction)
+    if number is None:
+        return "n/a"
+    return f"{round(number * 100, digits) if digits else round(number * 100)}%"
+
+
+def _bar_width(fraction) -> str:
+    """A 0 to 1 fraction as a bar width between 0 and 100."""
+    number = _number(fraction)
+    if number is None:
+        return "0"
+    return str(round(min(max(number, 0.0), 1.0) * 100, 1))
+
+
+def _is_missing(value) -> bool:
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
 
 
 def _get_category_color(category: str) -> str:
@@ -24,7 +76,7 @@ def _get_category_color(category: str) -> str:
 
 def _build_table_headers(df: pd.DataFrame) -> str:
     display_cols = _get_display_cols(df)
-    return "".join("<th>" + col + "</th>" for col in display_cols)
+    return "".join("<th>" + _esc(col) + "</th>" for col in display_cols)
 
 
 def _get_display_cols(df: pd.DataFrame) -> list[str]:
@@ -36,24 +88,33 @@ def _get_display_cols(df: pd.DataFrame) -> list[str]:
 
 def _build_table_rows(df: pd.DataFrame, max_rows: int = 20) -> str:
     display_cols = _get_display_cols(df)
+    sample = df.head(max_rows)
+    values = {}
+    for col in display_cols:
+        column = sample[col]
+        if isinstance(column, pd.DataFrame):  # repeated column name: show the first
+            column = column.iloc[:, 0]
+        values[col] = column.tolist()
+
     rows = []
-    for idx in range(min(max_rows, len(df))):
+    for position in range(len(sample)):
         cells = []
         for col in display_cols:
-            val = df.iloc[idx].get(col, "")
-            if pd.isna(val):
+            val = values[col][position]
+            if _is_missing(val):
                 cell = '<span style="color:#4b5563">-</span>'
             elif col == "tier":
                 color_map = {"AI-Ready": "badge-green", "Needs Work": "badge-yellow", "Not AI-Ready": "badge-red"}
                 color_class = color_map.get(str(val), "")
-                cell = '<span class="badge ' + color_class + '">' + str(val) + '</span>'
+                cell = '<span class="badge ' + color_class + '">' + _esc(val) + '</span>'
             elif col == "composite":
-                cell = f"{float(val):.2f}"
+                number = _number(val)
+                cell = f"{number:.2f}" if number is not None else _esc(str(val)[:40])
             elif col == "email_category":
                 color_class = _get_category_color(str(val)).replace("metric-", "badge-")
-                cell = '<span class="badge ' + color_class + '">' + str(val) + '</span>'
+                cell = '<span class="badge ' + color_class + '">' + _esc(val) + '</span>'
             else:
-                cell = str(val)[:40]
+                cell = _esc(str(val)[:40])
             cells.append("<td>" + cell + "</td>")
         rows.append("<tr>" + "".join(cells) + "</tr>")
     return "\n".join(rows)
@@ -62,12 +123,12 @@ def _build_table_rows(df: pd.DataFrame, max_rows: int = 20) -> str:
 def _build_dimension_rows(dimensions: dict) -> str:
     rows = []
     for dim, score in dimensions.items():
-        width = str(round(score * 100, 1))
         row = (
             '<div class="dimension-row">'
-            '<span class="dimension-label">' + dim.capitalize() + '</span>'
-            '<div class="dimension-bar-wrap"><div class="dimension-bar" style="width: ' + width + '%"></div></div>'
-            '<span class="dimension-score">' + str(round(score * 100)) + '%</span>'
+            '<span class="dimension-label">' + _esc(str(dim).capitalize()) + '</span>'
+            '<div class="dimension-bar-wrap"><div class="dimension-bar" style="width: '
+            + _bar_width(score) + '%"></div></div>'
+            '<span class="dimension-score">' + _percent_text(score) + '</span>'
             '</div>'
         )
         rows.append(row)
@@ -77,15 +138,15 @@ def _build_dimension_rows(dimensions: dict) -> str:
 def _build_field_rows(field_stats: list[dict]) -> str:
     rows = []
     for fs in field_stats:
-        fill = fs["fill_rate"]
-        bar_color = "bar-green" if fill >= 0.9 else ("bar-yellow" if fill >= 0.6 else "bar-red")
-        width = str(round(fill * 100, 1))
+        fill = _number(fs.get("fill_rate"))
+        level = fill if fill is not None else 0.0
+        bar_color = "bar-green" if level >= 0.9 else ("bar-yellow" if level >= 0.6 else "bar-red")
         row = (
             "<tr>"
-            "<td>" + fs["field"] + "</td>"
-            "<td>" + str(round(fill * 100)) + "%</td>"
+            "<td>" + _esc(fs.get("field", "")) + "</td>"
+            "<td>" + _percent_text(fill) + "</td>"
             '<td><div class="bar-container" style="min-width:150px">'
-            '<div class="bar ' + bar_color + '" style="width:' + width + '%"></div>'
+            '<div class="bar ' + bar_color + '" style="width:' + _bar_width(fill) + '%"></div>'
             "</div></td>"
             "</tr>"
         )
@@ -98,8 +159,8 @@ def _build_validation_cards(validation_stats: dict) -> str:
     for cat, count in validation_stats.items():
         color = _get_category_color(str(cat))
         card = (
-            '<div class="card"><h3>' + str(cat) + '</h3>'
-            '<div class="metric ' + color + '">' + str(count) + '</div></div>'
+            '<div class="card"><h3>' + _esc(cat) + '</h3>'
+            '<div class="metric ' + color + '">' + _esc(count) + '</div></div>'
         )
         cards.append(card)
     return "".join(cards)
@@ -113,11 +174,15 @@ def generate_dashboard(
     decay_report: dict | None = None,
     output_path: str | Path = "dashboard.html",
 ) -> Path:
-    """Generate a standalone HTML dashboard with all pipeline results."""
+    """Generate a standalone HTML dashboard with all pipeline results.
+
+    All text taken from the data is HTML-escaped. Averages that cannot be
+    worked out (an empty frame, a missing score column) are shown as "n/a".
+    """
     output_path = Path(output_path)
 
     total_after = len(df)
-    total_before = before_profile["total_records"]
+    total_before = before_profile.get("total_records", total_after)
 
     # Tier distribution
     tier_data = {"AI-Ready": 0, "Needs Work": 0, "Not AI-Ready": 0}
@@ -131,14 +196,15 @@ def generate_dashboard(
     dimensions = {}
     for dim in ["completeness", "consistency", "connectedness", "currentness"]:
         if dim in df.columns:
-            dimensions[dim] = round(df[dim].mean(), 3)
+            dimensions[dim] = _mean(df[dim])
 
-    composite_avg = round(df["composite"].mean(), 3) if "composite" in df.columns else 0
+    # None when there is no composite column or no rows: shown as "n/a", never as 0%
+    composite_avg = _mean(df["composite"]) if "composite" in df.columns else None
 
     # Field fill rates
     field_stats = []
     for col_name, stats in before_profile.get("columns", {}).items():
-        field_stats.append({"field": col_name, "fill_rate": stats["fill_rate"]})
+        field_stats.append({"field": col_name, "fill_rate": (stats or {}).get("fill_rate")})
 
     # Validation stats
     validation_stats = {}
@@ -148,8 +214,15 @@ def generate_dashboard(
     decay_data = decay_report or {}
 
     # Determine colors
-    composite_color = "metric-green" if composite_avg >= 0.8 else ("metric-yellow" if composite_avg >= 0.5 else "metric-red")
-    composite_bar_color = "bar-green" if composite_avg >= 0.8 else ("bar-yellow" if composite_avg >= 0.5 else "bar-red")
+    if composite_avg is None:
+        composite_color = ""
+        composite_bar_color = "bar-red"
+    else:
+        composite_color = "metric-green" if composite_avg >= 0.8 else ("metric-yellow" if composite_avg >= 0.5 else "metric-red")
+        composite_bar_color = "bar-green" if composite_avg >= 0.8 else ("bar-yellow" if composite_avg >= 0.5 else "bar-red")
+    composite_text = _percent_text(composite_avg, 1)
+    composite_text_whole = _percent_text(composite_avg)
+    composite_width = _bar_width(composite_avg)
 
     # Tier bar widths
     tier_ai_width = str(round(tier_data["AI-Ready"] / max(total_after, 1) * 100, 1))
@@ -178,21 +251,26 @@ def generate_dashboard(
     if decay_data:
         decay_section = (
             '<div class="section">'
-            '<div class="section-title">Freshness & Decay Monitor</div>'
+            '<div class="section-title">Freshness &amp; Decay Monitor</div>'
             '<div class="grid">'
-            '<div class="card"><h3>Stale Records (>90 days)</h3>'
-            '<div class="metric metric-red">' + str(decay_data.get("stale_records", 0)) + '</div>'
-            '<div class="metric-sub">' + str(decay_data.get("stale_percentage", 0)) + '% of dataset</div></div>'
+            '<div class="card"><h3>Stale Records (&gt;90 days)</h3>'
+            '<div class="metric metric-red">' + _esc(decay_data.get("stale_records", 0)) + '</div>'
+            '<div class="metric-sub">' + _esc(decay_data.get("stale_percentage", 0)) + '% of dataset</div></div>'
             '<div class="card"><h3>Average Record Age</h3>'
-            '<div class="metric">' + str(decay_data.get("average_age_days", "N/A")) + '</div>'
+            '<div class="metric">' + _esc(decay_data.get("average_age_days", "N/A")) + '</div>'
             '<div class="metric-sub">days since last update</div></div>'
             '<div class="card"><h3>90-Day Cliff Breached</h3>'
-            '<div class="metric metric-yellow">' + str(decay_data.get("90_day_cliff_breached", 0)) + '</div>'
+            '<div class="metric metric-yellow">' + _esc(decay_data.get("90_day_cliff_breached", 0)) + '</div>'
             '<div class="metric-sub">records at risk</div></div>'
             '</div></div>'
         )
 
     generated_time = datetime.now().strftime("%B %d, %Y at %H:%M")
+    by_type = audit_summary.get("by_type") or {}
+    try:
+        removed_text = total_before - total_after
+    except TypeError:
+        removed_text = "n/a"
 
     html = """<!DOCTYPE html>
 <html lang="en">
@@ -379,23 +457,23 @@ def generate_dashboard(
     <div class="grid">
         <div class="card">
             <h3>Records Processed</h3>
-            <div class="metric">""" + str(total_before) + """</div>
+            <div class="metric">""" + _esc(total_before) + """</div>
             <div class="metric-sub">Input records ingested</div>
         </div>
         <div class="card">
             <h3>Duplicates Resolved</h3>
-            <div class="metric metric-green">""" + str(dedup_stats.get('records_merged', 0)) + """</div>
-            <div class="metric-sub">""" + str(dedup_stats.get('exact_duplicate_clusters', 0)) + """ exact + """ + str(dedup_stats.get('fuzzy_duplicate_pairs', 0)) + """ fuzzy clusters</div>
+            <div class="metric metric-green">""" + _esc(dedup_stats.get('records_merged', 0)) + """</div>
+            <div class="metric-sub">""" + _esc(dedup_stats.get('exact_duplicate_clusters', 0)) + """ exact + """ + _esc(dedup_stats.get('fuzzy_duplicate_pairs', 0)) + """ fuzzy clusters</div>
         </div>
         <div class="card">
             <h3>Clean Records Output</h3>
             <div class="metric metric-blue">""" + str(total_after) + """</div>
-            <div class="metric-sub">""" + str(total_before - total_after) + """ removed as duplicates</div>
+            <div class="metric-sub">""" + _esc(removed_text) + """ removed as duplicates</div>
         </div>
         <div class="card">
             <h3>Composite AI-Readiness</h3>
-            <div class="metric """ + composite_color + """">""" + str(round(composite_avg * 100, 1)) + """%</div>
-            <div class="bar-container"><div class="bar """ + composite_bar_color + """" style="width: """ + str(round(composite_avg * 100, 1)) + """%"></div></div>
+            <div class="metric """ + composite_color + """">""" + composite_text + """</div>
+            <div class="bar-container"><div class="bar """ + composite_bar_color + """" style="width: """ + composite_width + """%"></div></div>
         </div>
     </div>
 
@@ -424,8 +502,8 @@ def generate_dashboard(
             """ + dimension_rows + """
             <div class="dimension-row" style="border-top: 1px solid #2d2d3f; margin-top: 8px; padding-top: 12px;">
                 <span class="dimension-label"><strong>Composite</strong></span>
-                <div class="dimension-bar-wrap"><div class="dimension-bar" style="width: """ + str(round(composite_avg * 100, 1)) + """%; background: linear-gradient(90deg, #34d399, #10b981);"></div></div>
-                <span class="dimension-score"><strong>""" + str(round(composite_avg * 100)) + """%</strong></span>
+                <div class="dimension-bar-wrap"><div class="dimension-bar" style="width: """ + composite_width + """%; background: linear-gradient(90deg, #34d399, #10b981);"></div></div>
+                <span class="dimension-score"><strong>""" + composite_text_whole + """</strong></span>
             </div>
         </div>
     </div>
@@ -435,27 +513,27 @@ def generate_dashboard(
         <div class="section-title">Audit Trail Summary</div>
         <div class="audit-summary">
             <div class="audit-item">
-                <div class="num">""" + str(audit_summary.get('total_changes', 0)) + """</div>
+                <div class="num">""" + _esc(audit_summary.get('total_changes', 0)) + """</div>
                 <div class="label">Total Mutations</div>
             </div>
             <div class="audit-item">
-                <div class="num">""" + str(audit_summary.get('unique_records_affected', 0)) + """</div>
+                <div class="num">""" + _esc(audit_summary.get('unique_records_affected', 0)) + """</div>
                 <div class="label">Records Affected</div>
             </div>
             <div class="audit-item">
-                <div class="num">""" + str(audit_summary.get('unique_fields_affected', 0)) + """</div>
+                <div class="num">""" + _esc(audit_summary.get('unique_fields_affected', 0)) + """</div>
                 <div class="label">Fields Modified</div>
             </div>
             <div class="audit-item">
-                <div class="num">""" + str(audit_summary.get('by_type', {}).get('normalize', 0)) + """</div>
+                <div class="num">""" + _esc(by_type.get('normalize', 0)) + """</div>
                 <div class="label">Normalizations</div>
             </div>
             <div class="audit-item">
-                <div class="num">""" + str(audit_summary.get('by_type', {}).get('validate', 0)) + """</div>
+                <div class="num">""" + _esc(by_type.get('validate', 0)) + """</div>
                 <div class="label">Validations</div>
             </div>
             <div class="audit-item">
-                <div class="num">""" + str(audit_summary.get('by_type', {}).get('enrich', 0)) + """</div>
+                <div class="num">""" + _esc(by_type.get('enrich', 0)) + """</div>
                 <div class="label">Enrichments</div>
             </div>
         </div>
@@ -496,7 +574,7 @@ def generate_dashboard(
     </div>
 
     <div class="footer">
-        <p>AI-Ready Data & Enrichment Governance Engine v0.1.0</p>
+        <p>AI-Ready Data &amp; Enrichment Governance Engine v0.1.0</p>
         <p>Open-source GTM data quality pipeline</p>
     </div>
 </body>

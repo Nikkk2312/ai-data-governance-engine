@@ -1,4 +1,4 @@
-"""Reporting module — before/after impact reports and summary stats."""
+"""Reporting module: before/after impact reports and summary stats."""
 
 from __future__ import annotations
 
@@ -11,6 +11,17 @@ import pandas as pd
 
 
 console = Console(force_terminal=True)
+
+
+def _average(series: pd.Series) -> float:
+    """The mean of a score column. No values (an empty dataset, or all missing) gives 0.0."""
+    mean = pd.to_numeric(series, errors="coerce").mean()
+    return float(mean) if pd.notna(mean) else 0.0
+
+
+def _bar_length(score: float, width: int = 20) -> int:
+    """How many of ``width`` bar cells a 0-1 score fills."""
+    return max(0, min(width, int(score * width)))
 
 
 def render_profile_summary(profile: dict, title: str = "Dataset Profile") -> None:
@@ -56,7 +67,8 @@ def render_scoring_summary(df: pd.DataFrame) -> None:
         return
 
     tier_counts = df["tier"].value_counts()
-    avg_score = df["composite"].mean()
+    avg_score = _average(df["composite"])
+    total = len(df)
     dimension_cols = ["completeness", "consistency", "connectedness", "currentness"]
 
     # Tier distribution
@@ -67,8 +79,9 @@ def render_scoring_summary(df: pd.DataFrame) -> None:
 
     tier_styles = {"AI-Ready": "green", "Needs Work": "yellow", "Not AI-Ready": "red"}
     for tier_name in ["AI-Ready", "Needs Work", "Not AI-Ready"]:
-        count = tier_counts.get(tier_name, 0)
-        pct = f"{count / len(df) * 100:.1f}%"
+        count = int(tier_counts.get(tier_name, 0))
+        # An empty dataset has no percentages to show
+        pct = f"{count / total * 100:.1f}%" if total > 0 else "-"
         style = tier_styles.get(tier_name, "white")
         table.add_row(f"[{style}]{tier_name}[/{style}]", str(count), pct)
 
@@ -82,13 +95,13 @@ def render_scoring_summary(df: pd.DataFrame) -> None:
 
     for dim in dimension_cols:
         if dim in df.columns:
-            avg = df[dim].mean()
-            bar_len = int(avg * 20)
+            avg = _average(df[dim])
+            bar_len = _bar_length(avg)
             bar = "[green]" + "#" * bar_len + "[/green]" + "." * (20 - bar_len)
             dim_table.add_row(dim.capitalize(), f"{avg:.3f}", bar)
 
     dim_table.add_row("", "", "")
-    composite_bar_len = int(avg_score * 20)
+    composite_bar_len = _bar_length(avg_score)
     composite_bar = "[bold green]" + "#" * composite_bar_len + "[/bold green]" + "." * (20 - composite_bar_len)
     dim_table.add_row("[bold]COMPOSITE[/bold]", f"[bold]{avg_score:.3f}[/bold]", composite_bar)
 
@@ -99,7 +112,7 @@ def render_before_after(before_profile: dict, after_df: pd.DataFrame, dedup_stat
     """Render the full before/after impact report."""
     console.print("\n")
     console.print(Panel(
-        "[bold]AI-Ready Data Governance Engine — Pipeline Report[/bold]",
+        "[bold]AI-Ready Data Governance Engine: Pipeline Report[/bold]",
         style="bold blue",
     ))
 
@@ -126,4 +139,3 @@ def render_before_after(before_profile: dict, after_df: pd.DataFrame, dedup_stat
     # Scoring summary
     render_scoring_summary(after_df)
 
-    console.print("\n[dim]Run with --output to export cleaned dataset.[/dim]\n")

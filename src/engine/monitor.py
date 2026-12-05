@@ -1,4 +1,4 @@
-"""Freshness monitoring and decay detection — the 'living pipeline' layer.
+"""Freshness monitoring and decay detection: the 'living pipeline' layer.
 
 Key concepts:
 - 90-day cliff: records untouched for 90+ days are ~4x more likely to be stale
@@ -8,9 +8,11 @@ Key concepts:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pandas as pd
+
+from engine import columns as cols
 
 
 def detect_stale_records(
@@ -18,42 +20,39 @@ def detect_stale_records(
     date_col: str = "last_modified",
     threshold_days: int = 90,
 ) -> pd.DataFrame:
-    """Flag records that have crossed the staleness threshold."""
+    """Flag records that have crossed the staleness threshold.
+
+    Adds ``days_since_update``, ``is_stale`` and ``decay_risk`` (low, medium,
+    high, critical). A record with no readable date counts as stale with high
+    risk: nobody can show it is fresh. If the list has no date column at all,
+    ``df.attrs["monitor"]["date_column"]`` is None so callers can say so.
+    """
     df = df.copy()
-    now = datetime.now(timezone.utc)
+    if date_col not in df.columns:
+        date_col = cols.date_column(df)
 
-    df["days_since_update"] = None
-    df["is_stale"] = False
-    df["decay_risk"] = "low"
+    if date_col:
+        dates = cols.parse_dates(df[date_col])
+        ages = (pd.Timestamp.now(tz="UTC").tz_localize(None) - dates).dt.days
+    else:
+        ages = pd.Series(float("nan"), index=df.index)
 
-    for idx in range(len(df)):
-        val = df.at[idx, date_col] if date_col in df.columns else None
-        if pd.isna(val):
-            df.at[idx, "is_stale"] = True
-            df.at[idx, "decay_risk"] = "high"
-            continue
+    def risk(age) -> str:
+        if pd.isna(age):
+            return "high"
+        if age > threshold_days * 2:
+            return "critical"
+        if age > threshold_days:
+            return "high"
+        if age > threshold_days * 0.7:
+            return "medium"
+        return "low"
 
-        try:
-            date_val = pd.to_datetime(val)
-            if date_val.tzinfo is None:
-                date_val = date_val.tz_localize("UTC")
-            age_days = (now - date_val).days
-            df.at[idx, "days_since_update"] = age_days
-
-            if age_days > threshold_days * 2:
-                df.at[idx, "is_stale"] = True
-                df.at[idx, "decay_risk"] = "critical"
-            elif age_days > threshold_days:
-                df.at[idx, "is_stale"] = True
-                df.at[idx, "decay_risk"] = "high"
-            elif age_days > threshold_days * 0.7:
-                df.at[idx, "decay_risk"] = "medium"
-            else:
-                df.at[idx, "decay_risk"] = "low"
-        except (ValueError, TypeError):
-            df.at[idx, "is_stale"] = True
-            df.at[idx, "decay_risk"] = "high"
-
+    df["days_since_update"] = pd.Series([None if pd.isna(a) else int(a) for a in ages], index=df.index, dtype=object)
+    df["decay_risk"] = pd.Series([risk(a) for a in ages], index=df.index, dtype=object)
+    df["is_stale"] = pd.Series([bool(pd.isna(a) or a > threshold_days) for a in ages], index=df.index, dtype=bool)
+    df.attrs["monitor"] = {"date_column": date_col, "threshold_days": threshold_days,
+                           "records_without_date": int(ages.isna().sum())}
     return df
 
 
@@ -69,7 +68,7 @@ def generate_decay_report(df: pd.DataFrame) -> dict:
     days_col = "days_since_update"
     avg_age = None
     if days_col in df.columns:
-        valid_ages = df[days_col].dropna()
+        valid_ages = pd.to_numeric(df[days_col], errors="coerce").dropna()
         if len(valid_ages) > 0:
             avg_age = valid_ages.mean()
 
@@ -78,20 +77,20 @@ def generate_decay_report(df: pd.DataFrame) -> dict:
         "stale_records": int(stale_count),
         "stale_percentage": round(stale_count / total * 100, 1) if total > 0 else 0,
         "risk_distribution": {
-            "critical": risk_counts.get("critical", 0),
-            "high": risk_counts.get("high", 0),
-            "medium": risk_counts.get("medium", 0),
-            "low": risk_counts.get("low", 0),
+            "critical": int(risk_counts.get("critical", 0)),
+            "high": int(risk_counts.get("high", 0)),
+            "medium": int(risk_counts.get("medium", 0)),
+            "low": int(risk_counts.get("low", 0)),
         },
-        "average_age_days": round(avg_age, 1) if avg_age else None,
-        "90_day_cliff_breached": risk_counts.get("high", 0) + risk_counts.get("critical", 0),
+        "average_age_days": round(float(avg_age), 1) if avg_age is not None else None,
+        "90_day_cliff_breached": int(risk_counts.get("high", 0) + risk_counts.get("critical", 0)),
     }
 
 
 def compare_pipeline_runs(current_stats: dict, previous_stats: dict | None = None) -> dict:
     """Compare current run to previous run for trend detection."""
     if not previous_stats:
-        return {"trend": "baseline", "details": "First run — no comparison available"}
+        return {"trend": "baseline", "details": "First run: no comparison available"}
 
     trends = {}
 
@@ -138,9 +137,9 @@ def generate_monitoring_summary(df: pd.DataFrame, config: dict) -> dict:
     score_summary = {}
     if "composite" in df.columns:
         score_summary = {
-            "avg_composite_score": round(df["composite"].mean(), 4),
-            "min_score": round(df["composite"].min(), 4),
-            "max_score": round(df["composite"].max(), 4),
+            "avg_composite_score": round(float(df["composite"].mean()), 4) if len(df) else 0.0,
+            "min_score": round(float(df["composite"].min()), 4) if len(df) else 0.0,
+            "max_score": round(float(df["composite"].max()), 4) if len(df) else 0.0,
             "below_threshold": int((df["composite"] < 0.5).sum()),
         }
 

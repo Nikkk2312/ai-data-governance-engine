@@ -1,4 +1,4 @@
-# AI-Data Governance Engine — Default Configuration
+# AI-Data Governance Engine: default configuration
 # Override per-project by passing --config path/to/custom.yaml
 
 ingestion:
@@ -33,15 +33,18 @@ normalization:
     standardize_case: true
 
 deduplication:
-  blocking_keys: ["email_normalized", "domain_canonical"]
+  # Records with the same normalised email are merged outright.
   exact_match_fields: ["email_normalized"]
+  # Records at the same company (same email or company domain) are then compared by name.
   fuzzy:
     enabled: true
-    fields: ["company_name_clean", "full_name"]
-    threshold: 85  # 0-100 similarity score
+    auto_merge_threshold: 92   # name similarity at or above this is merged
+    review_threshold: 75       # between the two lines: review queue (or the local LLM); below: not a match
     algorithm: "token_sort_ratio"
+    llm_min_confidence: 0.8    # how sure the LLM must be before its answer is used
   survivorship:
-    strategy: "most_complete"  # most_complete | most_recent | manual
+    strategy: "most_complete"  # most_complete | most_recent
+    date_fields: ["last_modified", "updated_at", "created_at"]
   lead_to_account:
     enabled: true
     domain_field: "domain_canonical"
@@ -62,8 +65,8 @@ scoring:
       checks: ["has_company_match", "email_domain_matches_company", "has_enrichment_source"]
     currentness:
       weight: 0.20
-      stale_threshold_days: 180
-      date_fields: ["last_modified", "created_at"]
+      stale_threshold_days: 90   # full score up to 30 days, straight line down to 0.1 here, 0 at twice this
+      date_fields: ["last_modified", "updated_at", "created_at"]
   tiers:
     ai_ready:
       min_score: 0.80
@@ -110,8 +113,12 @@ compliance:
 
 validation:
   rules: []  # Empty = auto-detect from column names
-  skip_smtp: true
+  skip_smtp: true             # SMTP probing is slow and often blocked, so it is off unless asked for
   check_email_security: true  # SPF/DKIM/DMARC
+
+enrichment:
+  wikidata: true       # look up company facts on Wikidata (accepted only when the website matches)
+  budget_seconds: 45   # stop looking things up after this long and say what was not reached
 
 health:
   weights:
