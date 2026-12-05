@@ -14,6 +14,7 @@ from engine.audit import reset_audit_log
 from engine.config import ConfigError, load_config
 from engine.dashboard import generate_dashboard
 from engine.dedupe import deduplicate
+from engine.dedupe import limit_notes as dedupe_limit_notes
 from engine.enrich import enrich_dataframe
 from engine.ingest import load_file, profile_dataset
 from engine.llm import adjudicate_match, classify_titles_batch, llm_status
@@ -182,6 +183,8 @@ def run(
         if dedup_stats.get("fuzzy_sent_to_review"):
             console.print(f"    [yellow]{dedup_stats['fuzzy_sent_to_review']} possible duplicate pairs were NOT merged[/yellow] "
                           "and wait for a person in the review queue file.")
+        for limit_note in dedupe_limit_notes(dedup_stats):
+            console.print(f"    [yellow]{limit_note}[/yellow]")
         console.print()
 
     # 5. Enrich

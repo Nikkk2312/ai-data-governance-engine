@@ -43,6 +43,7 @@ DEFAULTS: dict = {
             "review_threshold": 75,
             "algorithm": "token_sort_ratio",
             "llm_min_confidence": 0.8,
+            "max_review_pairs": 2000,
         },
         "survivorship": {"strategy": "most_complete", "date_fields": ["last_modified", "updated_at", "created_at"]},
         "lead_to_account": {"enabled": True, "domain_field": "domain_canonical",

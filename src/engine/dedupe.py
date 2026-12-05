@@ -11,10 +11,18 @@ How a duplicate is decided:
    queue, or to the local LLM when one is switched on and reachable.
 5. When records are merged the most complete one survives (ties go to the most
    recently modified), and any field it is missing is filled from the others.
+
+Two limits keep a worst-case list (thousands of near-identical records at a few
+companies) from using up time and memory. A group of more than 1,000 records at
+one company is compared in parts (``stats["large_groups_split"]``). The review
+queue lists at most ``max_review_pairs`` pairs (2,000 unless the configuration
+says otherwise); pairs found after that are counted in
+``stats["review_pairs_not_listed"]`` and their records are kept unmerged.
 """
 
 from __future__ import annotations
 
+from array import array
 from collections import defaultdict
 from typing import Callable
 
@@ -39,6 +47,14 @@ FREE_MAIL_DOMAINS = {
 # Above this size a block is split by the first letters of the name, to keep the
 # number of pair comparisons bounded on very large single-company lists.
 MAX_BLOCK_SIZE = 1000
+
+# The review queue is read by a person. Past this many pairs the rest are counted,
+# not listed, so a list of near-identical records cannot fill the memory.
+DEFAULT_MAX_REVIEW_PAIRS = 2000
+
+# Gray-zone pairs are noted as two record numbers and a score (16 bytes) until the
+# walk is over. Past this many, a pair is counted without being noted.
+MAX_GRAY_PAIRS_KEPT = 1_000_000
 
 # Columns the engine adds. They are ignored when counting how complete a record is.
 _DERIVED_SUFFIXES = ("_normalized", "_canonical", "_clean", "_standardized", "_e164", "_type", "_valid")
@@ -557,7 +573,11 @@ def cross_object_dedupe(
 def _pair_similarity(name_a: str, name_b: str, company_a: str, company_b: str,
                      has_names: bool, scorer) -> float | None:
     """Similarity of two records, or None when there is not enough to compare."""
-    company_score = scorer(company_a, company_b) if company_a and company_b else None
+    if company_a and company_b:
+        # the same text always scores 100, which is the usual case inside one company
+        company_score = 100.0 if company_a == company_b else scorer(company_a, company_b)
+    else:
+        company_score = None
     if has_names:
         if not name_a or not name_b:
             return None  # cannot tell two people apart without both names
@@ -568,22 +588,67 @@ def _pair_similarity(name_a: str, name_b: str, company_a: str, company_b: str,
     return company_score
 
 
-def _split_large_blocks(blocks: dict[str, list[int]], key: pd.Series | None) -> list[list[int]]:
-    """Yield blocks, splitting any oversized one by the first two letters of ``key``."""
+def _split_large_blocks(blocks: dict[str, list[int]], key: list[str] | None) -> tuple[list[list[int]], int]:
+    """Return the blocks to compare, and how many oversized blocks had to be split.
+
+    No returned block holds more than ``MAX_BLOCK_SIZE`` records, so the number of
+    pair comparisons grows with the size of the list, not with its square. An
+    oversized block is split by the first two letters of ``key`` (the name). A
+    part that is still too large is put in name order and cut into runs, so
+    near-identical names stay next to each other.
+    """
     result: list[list[int]] = []
+    split = 0
     for indices in blocks.values():
-        if len(indices) <= MAX_BLOCK_SIZE or key is None:
+        if len(indices) <= MAX_BLOCK_SIZE:
             result.append(indices)
             continue
-        parts: dict[str, list[int]] = defaultdict(list)
-        for idx in indices:
-            parts[str(key.at[idx])[:2]].append(idx)
-        result.extend(part for part in parts.values() if len(part) > 1)
-    return result
+        split += 1
+        if key is None:
+            parts = [indices]
+        else:
+            by_prefix: dict[str, list[int]] = defaultdict(list)
+            for idx in indices:
+                by_prefix[key[idx][:2]].append(idx)
+            parts = list(by_prefix.values())
+        for part in parts:
+            if len(part) > MAX_BLOCK_SIZE:
+                ordered = sorted(part, key=lambda idx: (key[idx], idx)) if key is not None else part
+                for start in range(0, len(ordered), MAX_BLOCK_SIZE):
+                    run = ordered[start:start + MAX_BLOCK_SIZE]
+                    if len(run) > 1:
+                        result.append(run)
+            elif len(part) > 1:
+                result.append(part)
+    return result, split
 
 
 def _display_record(df: pd.DataFrame, idx: int, fields: list[str]) -> dict:
     return {f: _text(df.at[idx, f]) for f in fields if f in df.columns and _text(df.at[idx, f])}
+
+
+def limit_notes(stats: dict) -> list[str]:
+    """Plain sentences about the two limits, for the web app and the command line.
+
+    Empty when neither limit applied to the run that produced ``stats``.
+    """
+    notes = []
+    not_listed = int(stats.get("review_pairs_not_listed") or 0)
+    if not_listed:
+        notes.append(
+            f"The review queue lists at most {int(stats.get('max_review_pairs') or 0):,} unclear pairs. "
+            f"{not_listed:,} more were found and are not listed. Their records were kept, not merged. "
+            "The limit is deduplication.fuzzy.max_review_pairs in the configuration."
+        )
+    split = int(stats.get("large_groups_split") or 0)
+    if split:
+        groups = ("1 company group had more than {size:,} records and was" if split == 1
+                  else f"{split:,} company groups had more than {{size:,}} records each and were")
+        notes.append(
+            groups.format(size=MAX_BLOCK_SIZE) + " compared in parts, in name order. "
+            "Duplicates that fall in different parts are not found."
+        )
+    return notes
 
 
 def deduplicate(
@@ -610,6 +675,10 @@ def deduplicate(
     review_threshold = min(review_threshold, auto_threshold)
     scorer = getattr(fuzz, fuzzy_cfg.get("algorithm", "token_sort_ratio"), fuzz.token_sort_ratio)
     min_llm_confidence = float(fuzzy_cfg.get("llm_min_confidence", 0.8))
+    try:
+        max_review_pairs = max(0, int(fuzzy_cfg.get("max_review_pairs", DEFAULT_MAX_REVIEW_PAIRS)))
+    except (TypeError, ValueError):
+        max_review_pairs = DEFAULT_MAX_REVIEW_PAIRS
 
     df = df.reset_index(drop=True)
     stats = {
@@ -624,6 +693,11 @@ def deduplicate(
         "review_queue": [],
         "auto_merge_threshold": auto_threshold,
         "review_threshold": review_threshold,
+        "max_review_pairs": max_review_pairs,
+        # gray-zone pairs found after the queue was full: counted, not listed, records kept
+        "review_pairs_not_listed": 0,
+        # groups of more than MAX_BLOCK_SIZE records at one company, compared in parts
+        "large_groups_split": 0,
     }
     if df.empty:
         stats["records_after"] = 0
@@ -635,10 +709,27 @@ def deduplicate(
     if not usable_exact and email_col:
         usable_exact = [email_col]
 
-    # Phase 1: exact duplicates
+    # Phase 1: exact duplicates. A record sits in at most one exact cluster.
     clusters = find_exact_duplicates(df, usable_exact)
     stats["exact_duplicate_clusters"] = len(clusters)
-    exact_pairs = {frozenset((a, b)) for c in clusters for a in c for b in c if a != b}
+    total = len(df)
+    exact_group = [-1] * total
+
+    # Records that belong together are kept as linked groups (union-find): one
+    # number per record, not one stored set per matching pair.
+    link = list(range(total))
+
+    def root(idx: int) -> int:
+        while link[idx] != idx:
+            link[idx] = link[link[idx]]
+            idx = link[idx]
+        return idx
+
+    for number, cluster in enumerate(clusters):
+        members = sorted(cluster)
+        for idx in members:
+            exact_group[idx] = number
+            link[root(idx)] = root(members[0])
 
     # Phase 2: fuzzy duplicates inside blocks
     review_pairs: list[dict] = []
@@ -657,82 +748,124 @@ def deduplicate(
             block_frame["domain"] = domain
         if not has_names and companies is not None and domain is None:
             block_frame["company"] = companies
-        blocks = build_blocks(block_frame, list(block_frame.columns))
 
-        seen: set[frozenset] = set()
+        # Plain lists: a cell lookup in a pandas Series costs far more than the comparison itself
+        name_of = [_text(v) for v in names.tolist()] if names is not None else [""] * total
+        company_of = [_text(v) for v in companies.tolist()] if companies is not None else [""] * total
+        email_of = [_text(v) for v in emails.tolist()] if emails is not None else None
+        phone_of = [_text(v) for v in phones.tolist()] if phones is not None else None
+        sort_key = name_of if has_names else (company_of if companies is not None else None)
+        can_compare = has_names or companies is not None
+
+        # Gray-zone pairs are only noted during the walk (two record numbers and a score)
+        # and decided after it, when every automatic merge is known.
+        gray_a, gray_b, gray_score = array("i"), array("i"), array("d")
+        gray_not_kept = 0
+
+        # One list per blocking key already walked: the block each record was compared in.
+        # A pair that shared a block under an earlier key is not compared a second time.
+        walked: list[list[int]] = []
+        for block_key in (list(block_frame.columns) if can_compare else []):
+            blocks, split = _split_large_blocks(build_blocks(block_frame, [block_key]), sort_key)
+            stats["large_groups_split"] += split
+            block_of = [-1] * total
+            for number, indices in enumerate(blocks):
+                for idx in indices:
+                    block_of[idx] = number
+                for i, a in enumerate(indices):
+                    name_a, company_a, exact_a = name_of[a], company_of[a], exact_group[a]
+                    earlier_a = [(earlier, earlier[a]) for earlier in walked if earlier[a] != -1]
+                    for b in indices[i + 1:]:
+                        if exact_a != -1 and exact_a == exact_group[b]:
+                            continue
+                        if earlier_a and any(earlier[b] == block for earlier, block in earlier_a):
+                            continue
+                        similarity = _pair_similarity(name_a, name_of[b], company_a, company_of[b], has_names, scorer)
+                        if similarity is None or similarity < review_threshold:
+                            continue
+                        stats["fuzzy_duplicate_pairs"] += 1
+
+                        # Two different email addresses usually mean two mailboxes. Names alone
+                        # are then not enough to merge without asking: a shared phone number is.
+                        emails_differ = bool(email_of is not None and email_of[a] and email_of[b]
+                                             and email_of[a] != email_of[b])
+                        same_phone = bool(phone_of is not None and phone_of[a] and phone_of[a] == phone_of[b])
+                        held_back = emails_differ and not same_phone
+
+                        if similarity >= auto_threshold and not held_back:
+                            link[root(a)] = root(b)
+                            stats["fuzzy_auto_merged"] += 1
+                        elif len(gray_a) < MAX_GRAY_PAIRS_KEPT:
+                            gray_a.append(a)
+                            gray_b.append(b)
+                            gray_score.append(similarity)
+                        else:
+                            gray_not_kept += 1
+            walked.append(block_of)
+
+        # Gray zone: ask the adjudicator if there is one, else queue for review.
         display_fields = [c for c in _data_columns(df)][:12]
-        sort_key = names if has_names else companies
-        for indices in _split_large_blocks(blocks, sort_key):
-            for i in range(len(indices)):
-                for j in range(i + 1, len(indices)):
-                    a, b = indices[i], indices[j]
-                    key = frozenset((a, b))
-                    if key in seen or key in exact_pairs:
-                        continue
-                    seen.add(key)
-                    similarity = _pair_similarity(
-                        names.at[a] if names is not None else "",
-                        names.at[b] if names is not None else "",
-                        companies.at[a] if companies is not None else "",
-                        companies.at[b] if companies is not None else "",
-                        has_names, scorer,
-                    )
-                    if similarity is None or similarity < review_threshold:
-                        continue
-                    stats["fuzzy_duplicate_pairs"] += 1
+        display_values = {f: df[f].tolist() for f in display_fields} if df.columns.is_unique else None
 
-                    # Two different email addresses usually mean two mailboxes. Names alone
-                    # are then not enough to merge without asking: a shared phone number is.
-                    emails_differ = bool(emails is not None and emails.at[a] and emails.at[b]
-                                         and emails.at[a] != emails.at[b])
-                    same_phone = bool(phones is not None and phones.at[a] and phones.at[a] == phones.at[b])
-                    held_back = emails_differ and not same_phone
+        def shown(idx: int) -> dict:
+            """The record as the review queue shows it: the first data columns that are filled."""
+            if display_values is None:
+                return _display_record(df, idx, display_fields)
+            record = {}
+            for field in display_fields:
+                value = _text(display_values[field][idx])
+                if value:
+                    record[field] = value
+            return record
 
-                    if similarity >= auto_threshold and not held_back:
-                        clusters.append({a, b})
-                        stats["fuzzy_auto_merged"] += 1
-                        continue
-
-                    # Gray zone: ask the adjudicator if there is one, else queue for review
-                    record_a = _display_record(df, a, display_fields)
-                    record_b = _display_record(df, b, display_fields)
-                    decision = None
-                    if adjudicator is not None:
-                        try:
-                            decision = adjudicator(record_a, record_b)
-                        except Exception as exc:  # the LLM must never break the pipeline
-                            decision = {"same": None, "confidence": 0.0, "reason": f"adjudicator error: {exc}"}
-                    if decision and decision.get("same") is True and \
-                            float(decision.get("confidence") or 0) >= min_llm_confidence:
-                        clusters.append({a, b})
-                        stats["llm_merged"] += 1
-                        continue
-                    if decision and decision.get("same") is False and \
-                            float(decision.get("confidence") or 0) >= min_llm_confidence:
-                        continue
-                    review_pairs.append({
-                        "_a": a,
-                        "_b": b,
-                        "record_a": record_a,
-                        "record_b": record_b,
-                        "similarity": round(float(similarity), 1),
-                        "reason": (
-                            "names match but the email addresses differ" if similarity >= auto_threshold
-                            else "similar names, below the auto-merge line"
-                        ) + (f" (model note: {decision['reason']})"
-                             if decision and decision.get("same") is not None and decision.get("reason") else ""),
-                    })
+        looked_at = 0
+        for a, b, similarity in zip(gray_a, gray_b, gray_score):
+            if root(a) == root(b):
+                continue  # the two records are merged anyway through other pairs: nothing to decide
+            if looked_at >= max_review_pairs:
+                # Past the limit the pair is only counted. Both records are kept as they are.
+                stats["review_pairs_not_listed"] += 1
+                continue
+            looked_at += 1
+            record_a, record_b = shown(a), shown(b)
+            decision = None
+            if adjudicator is not None:
+                try:
+                    decision = adjudicator(record_a, record_b)
+                except Exception as exc:  # the LLM must never break the pipeline
+                    decision = {"same": None, "confidence": 0.0, "reason": f"adjudicator error: {exc}"}
+            if decision and decision.get("same") is True and \
+                    float(decision.get("confidence") or 0) >= min_llm_confidence:
+                link[root(a)] = root(b)
+                stats["llm_merged"] += 1
+                continue
+            if decision and decision.get("same") is False and \
+                    float(decision.get("confidence") or 0) >= min_llm_confidence:
+                continue
+            review_pairs.append({
+                "_a": a,
+                "_b": b,
+                "record_a": record_a,
+                "record_b": record_b,
+                "similarity": round(float(similarity), 1),
+                "reason": (
+                    "names match but the email addresses differ" if similarity >= auto_threshold
+                    else "similar names, below the auto-merge line"
+                ) + (f" (model note: {decision['reason']})"
+                     if decision and decision.get("same") is not None and decision.get("reason") else ""),
+            })
+        stats["review_pairs_not_listed"] += gray_not_kept
 
     # A gray-zone pair needs no review if its two records end up merged anyway
-    group_of = {}
-    for number, group in enumerate(_union_clusters(clusters)):
-        for member in group:
-            group_of[member] = number
     review_pairs = [
         {k: v for k, v in pair.items() if not k.startswith("_")}
         for pair in review_pairs
-        if group_of.get(pair["_a"]) is None or group_of.get(pair["_a"]) != group_of.get(pair["_b"])
+        if root(pair["_a"]) != root(pair["_b"])
     ]
+    groups: dict[int, set[int]] = defaultdict(set)
+    for idx in range(total):
+        groups[root(idx)].add(idx)
+    clusters = [group for group in groups.values() if len(group) > 1]
 
     # Phase 3: merge
     records_before = len(df)

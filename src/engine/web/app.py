@@ -30,6 +30,7 @@ from engine.sample import load_sample as load_sample_data
 from engine.ingest import SUPPORTED_FORMATS, DataLoadError, load_file, profile_dataset
 from engine.normalize import normalize_dataframe
 from engine.dedupe import deduplicate, lead_to_account_match
+from engine.dedupe import limit_notes as dedupe_limit_notes
 from engine.scoring import score_dataset
 from engine.validate import validate_dataframe, check_dmarc_spf_dkim
 from engine.enrich import enrich_dataframe
@@ -1551,6 +1552,7 @@ def _stage_deduplicate(session_id: str, session: dict) -> dict:
     _mark(session, "deduplicate")
     session["stats"]["dedup"] = stats
     _snapshot(session_id, df, "after_deduplicate")
+    notes.extend(dedupe_limit_notes(stats))
 
     review_queue.load_pairs(stats.get("review_queue", []))
     if "merged_records" in df.columns:

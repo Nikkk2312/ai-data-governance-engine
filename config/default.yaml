@@ -42,6 +42,7 @@ deduplication:
     review_threshold: 75       # between the two lines: review queue (or the local LLM); below: not a match
     algorithm: "token_sort_ratio"
     llm_min_confidence: 0.8    # how sure the LLM must be before its answer is used
+    max_review_pairs: 2000     # the review queue lists this many pairs at most; more are counted, not listed
   survivorship:
     strategy: "most_complete"  # most_complete | most_recent
     date_fields: ["last_modified", "updated_at", "created_at"]
