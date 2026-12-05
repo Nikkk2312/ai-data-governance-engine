@@ -1,4 +1,4 @@
-"""Tests for LLM module (rule-based fast path — doesn't require Ollama running)."""
+"""Tests for LLM module (rule-based fast path, which does not need Ollama running)."""
 
 from engine.llm import classify_seniority
 

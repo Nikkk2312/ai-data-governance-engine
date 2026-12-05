@@ -1,0 +1,14 @@
+first_name,last_name,email,company,website,phone,title,industry,city,country,last_modified
+Asha,Verma,asha.verma@northwind-demo.example,Northwind Demo Inc.,https://www.northwind-demo.example/about,+1 415 555 0101,VP Sales,Software,San Francisco,US,2026-11-30
+ASHA,VERMA,Asha.Verma@Northwind-Demo.example,Northwind Demo,northwind-demo.example,,Vice President of Sales,,San Francisco,USA,2026-10-26
+asha,verma,asha.verma+news@northwind-demo.example, Northwind Demo LLC ,www.northwind-demo.example?utm_source=x,(415) 555-0101,vp sales,Software,,United States,2026-05-19
+Ben,Okafor,ben.okafor@northwind-demo.example,Northwind Demo Inc.,northwind-demo.example,+1 415 555 0102,Sr. Mgr Marketing,Software,Austin,US,2026-11-25
+Benn,Okafor,b.okafor@northwind-demo.example,Northwind Demo,northwind-demo.example,+1 415 555 0102,Senior Marketing Manager,Software,Austin,US,2026-11-23
+Carla,Diaz,carla@bluepeak-sample.example,BluePeak Sample Ltd.,bluepeak-sample.example,+44 20 7946 0958,CEO,Consulting,London,UK,2026-08-27
+Dev,Patel,,BluePeak Sample,,,Dir. of Eng,,London,gb,2025-10-31
+Eve,Stone,info@bluepeak-sample.example,BluePeak Sample Ltd,bluepeak-sample.example,,Marketing Coordinator,Consulting,,DE,
+Finn,Lee,finn@mailinator.com,Lakeside Test Co,lakeside-test.example,5125550199,sales rep,,Austin,us,2026-11-15
+Gia,Rossi,not-an-email,Lakeside Test Co.,http://lakeside-test.example/,+39 06 5555 0100,CMO,Retail,Rome,Italy,2026-12-02
+Hana,Kim,hana.kim@lakeside-test.example,Lakeside Test Co,lakeside-test.example,+1 512 555 0188,Account Executive,Retail,Austin,US,2026-10-06
+Ivan,Petrov,ivan.petrov@lakeside-test.example,Lakeside Test Co,lakeside-test.example,+1 512 555 0177,Account Executive,Retail,Austin,US,2026-10-05
+Hanna,Kim,h.kim@lakeside-test.example,Lakeside Test Co,lakeside-test.example,+1 512 555 0189,Account Executive,Retail,Austin,US,2026-10-07
