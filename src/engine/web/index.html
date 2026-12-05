@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Forge — AI-Data Governance Engine</title>
+    <title>Forge: AI-Data Governance Engine</title>
     <style>
         :root {
             --bg-primary: #0a0b10;
@@ -293,6 +293,33 @@
             color: var(--text-dim);
         }
         .empty-state h2 { color: var(--text-secondary); margin-bottom: 8px; }
+
+        /* Notes, errors and small controls */
+        .notes {
+            background: rgba(96,165,250,0.06); border: 1px solid var(--border);
+            border-left: 3px solid var(--accent-blue); border-radius: 8px;
+            padding: 12px 16px; margin-bottom: 16px;
+            font-size: 0.8rem; color: var(--text-secondary); line-height: 1.5;
+        }
+        .notes ul { margin: 6px 0 0 18px; }
+        .notes li { margin-bottom: 4px; }
+        .error-box {
+            background: rgba(248,113,113,0.08); border: 1px solid var(--accent-red);
+            border-radius: 8px; padding: 14px 18px; margin: 16px auto;
+            font-size: 0.85rem; color: var(--text-primary); text-align: left;
+        }
+        .error-box strong { color: var(--accent-red); }
+        a.btn { text-decoration: none; display: inline-block; }
+        .btn-sm { padding: 6px 12px; font-size: 0.75rem; }
+        .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+        .header-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+        .upload-zone:focus { outline: 2px solid var(--accent-blue); }
+        .sidebar { overflow-y: auto; flex-shrink: 0; }
+        @media (max-width: 800px) {
+            .app { flex-direction: column; height: auto; }
+            .sidebar { width: 100%; }
+            .main { overflow: visible; }
+        }
     </style>
 </head>
 <body>
@@ -303,53 +330,25 @@
             <div class="logo-sub">AI-Data Governance Engine</div>
 
             <ul class="pipeline-steps" id="pipeline-steps">
-                <li data-step="upload" class="active">
-                    <span class="step-num">1</span> Upload Data
-                </li>
-                <li data-step="profile">
-                    <span class="step-num">2</span> Profile & Inspect
-                </li>
-                <li data-step="normalize">
-                    <span class="step-num">3</span> Normalize
-                </li>
-                <li data-step="phone">
-                    <span class="step-num">4</span> Phone Validation
-                </li>
-                <li data-step="deduplicate">
-                    <span class="step-num">5</span> Deduplicate
-                </li>
-                <li data-step="validate">
-                    <span class="step-num">6</span> Validate Emails
-                </li>
-                <li data-step="enrich">
-                    <span class="step-num">7</span> Enrich
-                </li>
-                <li data-step="classify">
-                    <span class="step-num">8</span> Classify Titles
-                </li>
-                <li data-step="score">
-                    <span class="step-num">9</span> AI-Readiness Score
-                </li>
-                <li data-step="compliance">
-                    <span class="step-num">10</span> Compliance Scan
-                </li>
-                <li data-step="icp">
-                    <span class="step-num">11</span> ICP Scoring
-                </li>
-                <li data-step="lead_to_account">
-                    <span class="step-num">12</span> Lead-to-Account
-                </li>
-                <li data-step="monitor">
-                    <span class="step-num">13</span> Freshness Monitor
-                </li>
-                <li data-step="health">
-                    <span class="step-num">14</span> Health Dashboard
-                </li>
+                <li data-step="upload" class="active"><span class="step-num">1</span> Upload Data</li>
+                <li data-step="profile"><span class="step-num">2</span> Profile &amp; Inspect</li>
+                <li data-step="normalize"><span class="step-num">3</span> Normalize</li>
+                <li data-step="phone"><span class="step-num">4</span> Phone Validation</li>
+                <li data-step="deduplicate"><span class="step-num">5</span> Deduplicate</li>
+                <li data-step="validate"><span class="step-num">6</span> Validate Emails</li>
+                <li data-step="enrich"><span class="step-num">7</span> Enrich</li>
+                <li data-step="classify"><span class="step-num">8</span> Classify Titles</li>
+                <li data-step="score"><span class="step-num">9</span> AI-Readiness Score</li>
+                <li data-step="compliance"><span class="step-num">10</span> Compliance Scan</li>
+                <li data-step="icp"><span class="step-num">11</span> ICP Scoring</li>
+                <li data-step="lead_to_account"><span class="step-num">12</span> Lead-to-Account</li>
+                <li data-step="monitor"><span class="step-num">13</span> Freshness Monitor</li>
+                <li data-step="health"><span class="step-num">14</span> Health Dashboard</li>
             </ul>
 
             <div style="padding-top:16px; border-top: 1px solid var(--border); margin-top:16px;">
                 <div style="font-size:0.75rem; color:var(--text-dim);">Session</div>
-                <div style="font-size:0.8rem; color:var(--text-secondary);" id="session-info">No data loaded</div>
+                <div style="font-size:0.8rem; color:var(--text-secondary); word-break:break-word;" id="session-info">No data loaded</div>
             </div>
         </aside>
 
@@ -360,7 +359,7 @@
                     <h1 style="font-size:1.1rem;" id="page-title">Upload Data</h1>
                     <p style="font-size:0.8rem; color:var(--text-dim);" id="page-desc">Start by uploading a CSV, JSON, or Excel file</p>
                 </div>
-                <div id="header-actions"></div>
+                <div id="header-actions" class="header-actions"></div>
             </div>
 
             <div class="content" id="content">
@@ -371,18 +370,20 @@
                             <button class="btn btn-run" id="btn-sample" style="padding:16px 32px; font-size:1rem;">
                                 Load Sample Data (200 records)
                             </button>
-                            <p style="color:var(--text-dim); font-size:0.8rem; margin-top:8px;">Pre-loaded messy GTM lead list with duplicates, bad emails, stale records</p>
+                            <p style="color:var(--text-dim); font-size:0.8rem; margin-top:8px;">A made-up, messy lead list with duplicates, bad emails and stale records</p>
                         </div>
                         <div style="color:var(--text-dim); font-size:0.8rem; margin:20px 0;">or</div>
-                        <div class="upload-zone" id="upload-zone">
-                            <h2>Drop your own data file here</h2>
-                            <p>Supports CSV, JSON, XLSX</p>
-                            <p style="margin-top:12px; color:var(--accent-blue);">click to browse</p>
-                            <input type="file" id="file-input" accept=".csv,.json,.xlsx">
+                        <div class="upload-zone" id="upload-zone" role="button" tabindex="0" aria-label="Choose a data file to upload">
+                            <div id="upload-prompt">
+                                <h2>Drop your own data file here</h2>
+                                <p>Supports CSV, TSV, JSON, XLSX. The first row must hold the column names.</p>
+                                <p style="margin-top:12px; color:var(--accent-blue);">click to browse</p>
+                            </div>
+                            <div id="upload-busy" class="loading" style="display:none; justify-content:center;"><span class="spinner"></span><span id="upload-busy-text">Reading the file...</span></div>
+                            <input type="file" id="file-input" accept=".csv,.tsv,.txt,.json,.xlsx">
                         </div>
-                        <div style="text-align:center; color:var(--text-dim); font-size:0.8rem; margin-top:16px;">
-                            <p>Your data stays local. Nothing is sent to external servers.</p>
-                        </div>
+                        <div id="upload-error" class="error-box" style="display:none;"></div>
+                        <div class="notes" id="status-box" style="text-align:left; margin-top:16px;">Checking what is switched on...</div>
                     </div>
                 </div>
 
@@ -404,30 +405,121 @@
         </main>
     </div>
 
-    <div class="toast" id="toast"></div>
+    <div class="toast" id="toast" role="status"></div>
 
     <script>
-    // State
-    let state = {
+    // ---------------------------------------------------------------- State
+    const state = {
         sessionId: null,
+        filename: '',
         currentStep: 'upload',
-        stagesCompleted: [],
-        data: null,
-        profile: null,
+        profileData: null,
+        results: {},      // stage key -> last result from the server
+        busy: false,
     };
 
-    // Elements
+    const STAGES = [
+        { key: 'normalize', api: 'normalize', label: 'Normalize',
+          desc: 'Standardize emails, domains, company names, countries, and job titles' },
+        { key: 'phone', api: 'phone', label: 'Phone Validation',
+          desc: 'Normalize to E.164 format, check validity and phone type' },
+        { key: 'deduplicate', api: 'deduplicate', label: 'Deduplicate',
+          desc: 'Merge duplicate records: exact email match, then fuzzy name match within a company' },
+        { key: 'validate', api: 'validate', label: 'Validate Emails',
+          desc: 'Check syntax, MX records, role-based, and disposable detection' },
+        { key: 'enrich', api: 'enrich', label: 'Enrich',
+          desc: 'Fill missing data from DNS, website parsing, and Wikidata (200+ tech signatures)' },
+        { key: 'classify', api: 'classify', label: 'Classify Titles',
+          desc: 'Map job titles to seniority levels and business functions' },
+        { key: 'score', api: 'score', label: 'AI-Readiness Score',
+          desc: 'Score every record on the 4-C rubric (Complete, Consistent, Connected, Current)' },
+        { key: 'compliance', api: 'compliance', label: 'Compliance Scan',
+          desc: 'PII detection, GDPR flagging, CCPA flagging' },
+        { key: 'icp', api: 'icp', label: 'ICP Scoring',
+          desc: 'Score leads against the Ideal Customer Profile in the config file' },
+        { key: 'lead_to_account', api: 'lead-to-account', label: 'Lead-to-Account',
+          desc: 'Match leads to accounts by domain and fuzzy company name' },
+        { key: 'monitor', api: 'monitor', label: 'Freshness Monitor',
+          desc: 'Detect stale records and decay risk (90-day cliff)' },
+        { key: 'health', api: 'health', label: 'Health Dashboard',
+          desc: 'Single-number data quality score with dimensional breakdown' },
+    ];
+    const STAGE_BY_KEY = Object.fromEntries(STAGES.map(s => [s.key, s]));
+
     const steps = document.querySelectorAll('.pipeline-steps li');
-    const content = document.getElementById('content');
     const toast = document.getElementById('toast');
 
-    // Navigation
+    // ---------------------------------------------------------------- Helpers
+    // Everything that comes from a file or the server goes through esc() before it is put in the page.
+    function esc(value) {
+        return String(value === null || value === undefined ? '' : value)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function num(value) {
+        const n = Number(value);
+        return Number.isFinite(n) ? n : 0;
+    }
+
+    async function api(path, options = {}) {
+        const headers = Object.assign({}, options.headers || {});
+        if (state.sessionId) headers['X-Session-Id'] = state.sessionId;
+        let res;
+        try {
+            res = await fetch(path, Object.assign({}, options, { headers }));
+        } catch (err) {
+            throw new Error('Could not reach the server. Check that it is still running, then try again.');
+        }
+        let data = null;
+        try { data = await res.json(); } catch (err) { data = null; }
+        if (!res.ok) {
+            const error = new Error((data && (data.error || data.detail)) || `The server answered with an error (${res.status}).`);
+            error.status = res.status;
+            throw error;
+        }
+        if (data === null) throw new Error('The server sent an answer that could not be read.');
+        return data;
+    }
+
+    function showToast(msg, isError) {
+        toast.textContent = msg;
+        toast.style.borderColor = isError ? 'var(--accent-red)' : 'var(--accent-green)';
+        toast.style.color = isError ? 'var(--accent-red)' : 'var(--accent-green)';
+        toast.style.display = 'block';
+        clearTimeout(showToast.timer);
+        showToast.timer = setTimeout(() => toast.style.display = 'none', 3500);
+    }
+
+    function notesHtml(notes) {
+        const list = (notes || []).filter(Boolean);
+        if (!list.length) return '';
+        return `<div class="notes"><strong>Good to know</strong><ul>${list.map(n => `<li>${esc(n)}</li>`).join('')}</ul></div>`;
+    }
+
+    function card(title, value, color, label) {
+        return `<div class="card"><h3>${esc(title)}</h3><div class="metric ${color || ''}">${esc(value)}</div>${label ? `<div class="metric-label">${esc(label)}</div>` : ''}</div>`;
+    }
+
+    function barRow(label, pct, colorClass, valueText) {
+        const width = Math.max(0, Math.min(100, num(pct)));
+        return `<div class="bar-row"><span class="bar-label">${esc(label)}</span><div class="bar-track"><div class="bar-fill ${colorClass}" style="width:${width}%"></div></div><span class="bar-value">${esc(valueText !== undefined ? valueText : Math.round(width) + '%')}</span></div>`;
+    }
+
+    function distributionHtml(title, dist) {
+        const entries = Object.entries(dist || {}).sort((a, b) => b[1] - a[1]);
+        if (!entries.length) return '';
+        const total = entries.reduce((sum, e) => sum + num(e[1]), 0) || 1;
+        return `<div class="card"><h3>${esc(title)}</h3>${entries.map(([name, count]) =>
+            barRow(name, num(count) / total * 100, 'bar-fill-blue', count)).join('')}</div>`;
+    }
+
+    // ---------------------------------------------------------------- Navigation
     steps.forEach(step => {
         step.addEventListener('click', () => {
             const stepName = step.dataset.step;
-            if (stepName === 'upload' || state.sessionId) {
-                showView(stepName);
-            }
+            if (state.busy) return;
+            if (stepName === 'upload' || state.sessionId) showView(stepName);
         });
     });
 
@@ -438,462 +530,601 @@
         if (view) view.style.display = 'block';
 
         steps.forEach(s => s.classList.remove('active'));
-        document.querySelector(`[data-step="${stepName}"]`).classList.add('active');
+        const li = document.querySelector(`[data-step="${stepName}"]`);
+        if (li) li.classList.add('active');
 
         const titles = {
             upload: ['Upload Data', 'Start by uploading a CSV, JSON, or Excel file'],
             profile: ['Profile & Inspect', 'Column-level data quality analysis'],
-            normalize: ['Normalize', 'Standardize emails, domains, company names, countries, and job titles'],
-            phone: ['Phone Validation', 'Normalize to E.164 format, detect carrier and phone type'],
-            deduplicate: ['Deduplicate', 'Resolve duplicate records using blocking + fuzzy matching'],
-            validate: ['Validate Emails', 'Check syntax, MX records, role-based, and disposable detection'],
-            enrich: ['Enrich', 'Fill missing data from DNS, website parsing, and Wikidata (200+ tech signatures)'],
-            classify: ['Classify Titles', 'Map job titles to seniority levels and business functions'],
-            score: ['AI-Readiness Score', 'Score every record on the 4-C rubric (Complete, Consistent, Connected, Current)'],
-            compliance: ['Compliance Scan', 'PII detection, GDPR flagging, CCPA flagging, data masking'],
-            icp: ['ICP Scoring', 'Score leads against Ideal Customer Profile — multi-dimensional fit analysis'],
-            lead_to_account: ['Lead-to-Account', 'Match leads to accounts by domain and fuzzy company name'],
-            monitor: ['Freshness Monitor', 'Detect stale records and decay risk (90-day cliff)'],
-            health: ['Health Dashboard', 'Single-number data quality score with dimensional breakdown'],
         };
-        document.getElementById('page-title').textContent = titles[stepName]?.[0] || '';
-        document.getElementById('page-desc').textContent = titles[stepName]?.[1] || '';
+        const stage = STAGE_BY_KEY[stepName];
+        const title = stage ? [stage.label, stage.desc] : (titles[stepName] || ['', '']);
+        document.getElementById('page-title').textContent = title[0];
+        document.getElementById('page-desc').textContent = title[1];
+
+        // A stage that has not run yet shows what it does and a button to run it
+        if (stage && view && !state.results[stepName] && !view.dataset.busy) renderStageIntro(stepName);
     }
 
-    // Sample data button
-    document.getElementById('btn-sample').addEventListener('click', async () => {
-        document.getElementById('btn-sample').disabled = true;
-        document.getElementById('btn-sample').textContent = 'Loading...';
-        const res = await fetch('/api/load-sample', { method: 'POST' });
-        const data = await res.json();
-        state.sessionId = data.session_id;
-        state.data = data.preview;
-        state.profile = data.profile;
-        document.getElementById('session-info').textContent = data.filename;
-        document.querySelector('[data-step="upload"]').classList.add('completed');
-        renderProfile(data);
-        showView('profile');
-        showToast('Sample data loaded - 200 records');
-    });
+    function renderHeaderActions() {
+        const box = document.getElementById('header-actions');
+        if (!state.sessionId) { box.innerHTML = ''; return; }
+        const sid = encodeURIComponent(state.sessionId);
+        box.innerHTML = `
+            <a class="btn btn-secondary btn-sm" href="/api/${sid}/download?format=csv" title="The list as it stands now">Download CSV</a>
+            <a class="btn btn-secondary btn-sm" href="/api/${sid}/download?format=xlsx">Excel</a>
+            <a class="btn btn-secondary btn-sm" href="/api/${sid}/audit?download=true" title="Every change made, with old and new value">Audit log</a>
+            <button class="btn btn-secondary btn-sm" id="btn-restart">Start over</button>`;
+        document.getElementById('btn-restart').addEventListener('click', startOver);
+    }
 
-    // Upload
+    function startOver() {
+        if (state.busy) return;
+        state.sessionId = null;
+        state.filename = '';
+        state.profileData = null;
+        state.results = {};
+        steps.forEach(s => s.classList.remove('completed'));
+        document.querySelectorAll('[id^="view-"]').forEach(v => { if (v.id !== 'view-upload') v.innerHTML = ''; });
+        document.getElementById('session-info').textContent = 'No data loaded';
+        document.getElementById('upload-error').style.display = 'none';
+        renderHeaderActions();
+        showView('upload');
+    }
+
+    function errorHtml(message, status) {
+        const expired = status === 404;
+        return `<div class="error-box" style="max-width:640px;margin:40px auto;">
+            <strong>${expired ? 'This session has ended' : 'That did not work'}</strong>
+            <p style="margin-top:6px;">${esc(message)}</p>
+        </div>`;
+    }
+
+    // ---------------------------------------------------------------- Loading data
     const uploadZone = document.getElementById('upload-zone');
     const fileInput = document.getElementById('file-input');
+    const sampleBtn = document.getElementById('btn-sample');
 
-    uploadZone.addEventListener('click', () => fileInput.click());
+    function setUploadBusy(busy, text) {
+        state.busy = busy;
+        document.getElementById('upload-prompt').style.display = busy ? 'none' : 'block';
+        document.getElementById('upload-busy').style.display = busy ? 'flex' : 'none';
+        if (text) document.getElementById('upload-busy-text').textContent = text;
+        sampleBtn.disabled = busy;
+    }
+
+    function showUploadError(message) {
+        const box = document.getElementById('upload-error');
+        box.innerHTML = `<strong>The file could not be loaded</strong><p style="margin-top:6px;">${esc(message)}</p>`;
+        box.style.display = 'block';
+    }
+
+    function dataLoaded(data, label) {
+        state.sessionId = data.session_id;
+        state.filename = label;
+        state.profileData = data;
+        state.results = {};
+        steps.forEach(s => s.classList.remove('completed'));
+        document.querySelectorAll('[id^="view-"]').forEach(v => { if (v.id !== 'view-upload') v.innerHTML = ''; });
+        document.getElementById('session-info').textContent = label;
+        document.querySelector('[data-step="upload"]').classList.add('completed');
+        document.getElementById('upload-error').style.display = 'none';
+        renderHeaderActions();
+        renderProfile(data);
+        showView('profile');
+    }
+
+    async function loadSample() {
+        if (state.busy) return false;
+        setUploadBusy(true, 'Loading the sample list...');
+        try {
+            const data = await api('/api/load-sample', { method: 'POST' });
+            dataLoaded(data, data.filename);
+            showToast(`Sample data loaded: ${data.records} records`);
+            return true;
+        } catch (err) {
+            showUploadError(err.message);
+            return false;
+        } finally {
+            setUploadBusy(false);
+        }
+    }
+    sampleBtn.addEventListener('click', loadSample);
+
+    uploadZone.addEventListener('click', () => { if (!state.busy) fileInput.click(); });
+    uploadZone.addEventListener('keydown', (e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && !state.busy) { e.preventDefault(); fileInput.click(); }
+    });
     uploadZone.addEventListener('dragover', (e) => { e.preventDefault(); uploadZone.classList.add('dragover'); });
     uploadZone.addEventListener('dragleave', () => uploadZone.classList.remove('dragover'));
     uploadZone.addEventListener('drop', (e) => {
         e.preventDefault();
         uploadZone.classList.remove('dragover');
-        if (e.dataTransfer.files.length) handleUpload(e.dataTransfer.files[0]);
+        if (e.dataTransfer.files.length && !state.busy) handleUpload(e.dataTransfer.files[0]);
     });
     fileInput.addEventListener('change', (e) => {
         if (e.target.files.length) handleUpload(e.target.files[0]);
+        fileInput.value = '';   // so the same file can be chosen again
     });
 
     async function handleUpload(file) {
-        uploadZone.innerHTML = '<div class="loading"><span class="spinner"></span>Processing...</div>';
+        setUploadBusy(true, `Reading ${file.name}...`);
         const form = new FormData();
         form.append('file', file);
-
-        const res = await fetch('/api/upload', { method: 'POST', body: form });
-        const data = await res.json();
-
-        state.sessionId = data.session_id;
-        state.data = data.preview;
-        state.profile = data.profile;
-
-        document.getElementById('session-info').textContent = `${data.filename} (${data.records} records)`;
-        document.querySelector('[data-step="upload"]').classList.add('completed');
-
-        renderProfile(data);
-        showView('profile');
-        showToast('Data loaded successfully');
+        try {
+            const data = await api('/api/upload', { method: 'POST', body: form });
+            dataLoaded(data, `${data.filename} (${data.records} records)`);
+            showToast('Data loaded successfully');
+        } catch (err) {
+            showUploadError(err.message);
+        } finally {
+            setUploadBusy(false);
+        }
     }
 
+    async function loadStatus() {
+        const box = document.getElementById('status-box');
+        try {
+            const s = await api('/api/status');
+            const opt = s.optional_steps || {};
+            const line = (name, item) => item ? `<li><strong>${esc(name)}:</strong> ${item.on ? 'on' : 'off'}. ${esc(item.detail || '')}</li>` : '';
+            box.innerHTML = `
+                <strong>No keys or sign-up needed.</strong> Everything below works out of the box; optional steps say when they are off.
+                <ul>
+                    ${line('Local LLM', opt.local_llm)}
+                    ${line('DNS and website lookups', opt.dns_and_website_lookups)}
+                    <li><strong>Limits here:</strong> ${esc(s.limits?.max_upload_mb)} MB and ${esc(Number(s.limits?.max_rows || 0).toLocaleString())} rows per file.</li>
+                    <li><strong>Your data:</strong> ${esc(s.data_handling || '')}</li>
+                </ul>`;
+        } catch (err) {
+            box.innerHTML = `<strong>Could not read the server status.</strong> ${esc(err.message)}`;
+        }
+    }
+    loadStatus();
+
+    // ---------------------------------------------------------------- Profile
     function renderProfile(data) {
         const view = document.getElementById('view-profile');
-        const cols = data.profile.columns;
+        const cols = (data.profile && data.profile.columns) || {};
+        const names = Object.keys(cols);
 
         let fieldsHtml = '';
         for (const [name, stats] of Object.entries(cols)) {
-            const pct = Math.round(stats.fill_rate * 100);
+            const pct = Math.round(num(stats.fill_rate) * 100);
             const barColor = pct >= 90 ? 'bar-fill-green' : (pct >= 60 ? 'bar-fill-yellow' : 'bar-fill-red');
-            fieldsHtml += `
-                <div class="bar-row">
-                    <span class="bar-label">${name}</span>
-                    <div class="bar-track"><div class="bar-fill ${barColor}" style="width:${pct}%"></div></div>
-                    <span class="bar-value">${pct}%</span>
-                </div>`;
+            fieldsHtml += barRow(name, pct, barColor);
         }
+        const avgFill = names.length ? Math.round(Object.values(cols).reduce((s, c) => s + num(c.fill_rate), 0) / names.length * 100) : 0;
 
         view.innerHTML = `
             <div class="grid grid-4">
-                <div class="card"><h3>Records</h3><div class="metric blue">${data.records}</div></div>
-                <div class="card"><h3>Fields</h3><div class="metric purple">${data.fields}</div></div>
-                <div class="card"><h3>Avg Fill Rate</h3><div class="metric green">${Math.round(Object.values(cols).reduce((s,c)=>s+c.fill_rate,0)/Object.keys(cols).length*100)}%</div></div>
-                <div class="card"><h3>Columns with Nulls</h3><div class="metric yellow">${Object.values(cols).filter(c=>c.null_count>0).length}</div></div>
+                ${card('Records', data.records, 'blue')}
+                ${card('Fields', data.fields, 'purple')}
+                ${card('Avg Fill Rate', avgFill + '%', 'green')}
+                ${card('Columns with Blanks', Object.values(cols).filter(c => num(c.null_count) > 0).length, 'yellow')}
             </div>
+            ${notesHtml(data.notes)}
             <div class="card">
                 <h3>Field Completeness</h3>
-                ${fieldsHtml}
+                ${fieldsHtml || '<p style="color:var(--text-dim)">No columns found</p>'}
             </div>
             <div class="section-title">Data Preview</div>
             ${renderTable(data.preview)}
             <div style="margin-top:20px; text-align:center; display:flex; gap:12px; justify-content:center; flex-wrap:wrap;">
-                <button class="btn btn-run" onclick="runStage('normalize')">Next: Normalize Data &rarr;</button>
-                <button class="btn btn-run-all" onclick="runAllSteps()">Run All Steps (Auto-Pipeline)</button>
+                <button class="btn btn-run" data-run="normalize">Next: Normalize Data &rarr;</button>
+                <button class="btn btn-run-all" data-run-all="1">Run All Steps (Auto-Pipeline)</button>
             </div>
         `;
         document.querySelector('[data-step="profile"]').classList.add('completed');
     }
 
-    // Stages that take longer need slower simulated progress
-    const stageSpeeds = {
-        normalize: { rate: 12, pause: 85 },
-        phone: { rate: 6, pause: 75 },
-        deduplicate: { rate: 8, pause: 80 },
-        validate: { rate: 1.2, pause: 70 },
-        enrich: { rate: 0.8, pause: 65 },
-        classify: { rate: 12, pause: 85 },
-        score: { rate: 14, pause: 88 },
-        compliance: { rate: 10, pause: 82 },
-        icp: { rate: 12, pause: 85 },
-        lead_to_account: { rate: 10, pause: 80 },
-        monitor: { rate: 16, pause: 90 },
-        health: { rate: 18, pause: 92 },
-        rules: { rate: 14, pause: 88 },
-    };
+    // Buttons inside rendered views are wired here, so no inline handlers are needed
+    document.getElementById('content').addEventListener('click', (e) => {
+        const target = e.target.closest('[data-run],[data-run-all],[data-decide],[data-goto]');
+        if (!target || state.busy) return;
+        if (target.dataset.runAll) runAllSteps();
+        else if (target.dataset.run) runStage(target.dataset.run);
+        else if (target.dataset.goto) showView(target.dataset.goto);
+        else if (target.dataset.decide) decideReview(target.dataset.item, target.dataset.decide, target);
+    });
 
-    async function runStage(stage) {
-        const view = document.getElementById('view-' + stage);
-        showView(stage);
-        const stageLabel = stage.charAt(0).toUpperCase() + stage.slice(1);
-
+    // ---------------------------------------------------------------- Stages
+    function renderStageIntro(stageKey) {
+        const stage = STAGE_BY_KEY[stageKey];
+        const view = document.getElementById('view-' + stageKey);
         view.innerHTML = `
-            <div style="max-width:480px;margin:60px auto;text-align:center;">
-                <div class="spinner" style="width:32px;height:32px;border-width:3px;margin:0 auto 20px;"></div>
-                <h3 style="margin-bottom:6px;">Running ${stageLabel}...</h3>
-                <p style="color:var(--text-dim);font-size:0.8rem;margin-bottom:24px;">This may take a moment. Please don't close this window.</p>
-                <div class="progress-bar" style="height:10px;border-radius:5px;">
-                    <div class="progress-fill" id="stage-progress" style="width:0%;border-radius:5px;"></div>
-                </div>
-                <div id="stage-pct" style="font-size:1.1rem;font-weight:600;color:var(--accent-blue);margin-top:12px;">0%</div>
-                <div id="stage-status" style="font-size:0.75rem;color:var(--text-dim);margin-top:8px;">Processing records...</div>
+            <div class="empty-state">
+                <h2>${esc(stage.label)}</h2>
+                <p style="margin-bottom:20px;">${esc(stage.desc)}. This step has not been run yet.</p>
+                <button class="btn btn-run" data-run="${esc(stageKey)}">Run ${esc(stage.label)}</button>
             </div>`;
-
-        // Simulate progress that slows down as it approaches the pause point
-        const speed = stageSpeeds[stage] || { rate: 5, pause: 75 };
-        let progress = 0;
-        const statusMsgs = [
-            [0, 'Initializing...'],
-            [8, 'Loading dataset...'],
-            [15, 'Processing records...'],
-            [35, 'Analyzing data patterns...'],
-            [55, 'Applying transformations...'],
-            [70, 'Finalizing results...'],
-        ];
-
-        const progressInterval = setInterval(() => {
-            const bar = document.getElementById('stage-progress');
-            const pct = document.getElementById('stage-pct');
-            const statusEl = document.getElementById('stage-status');
-            if (!bar) { clearInterval(progressInterval); return; }
-
-            // Slow down as we approach the pause ceiling
-            const remaining = speed.pause - progress;
-            const step = Math.max(0.1, remaining * speed.rate * 0.01);
-            progress = Math.min(progress + step, speed.pause);
-
-            const rounded = Math.round(progress);
-            bar.style.width = rounded + '%';
-            pct.textContent = rounded + '%';
-
-            // Update status message
-            for (let i = statusMsgs.length - 1; i >= 0; i--) {
-                if (rounded >= statusMsgs[i][0]) {
-                    if (statusEl) statusEl.textContent = statusMsgs[i][1];
-                    break;
-                }
-            }
-        }, 200);
-
-        const startTime = Date.now();
-        const apiStage = stage === 'lead_to_account' ? 'lead-to-account' : stage;
-        const res = await fetch(`/api/${state.sessionId}/${apiStage}`, { method: 'POST' });
-        clearInterval(progressInterval);
-        const data = await res.json();
-        const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-
-        // Snap to 100%
-        const bar = document.getElementById('stage-progress');
-        const pct = document.getElementById('stage-pct');
-        const statusEl = document.getElementById('stage-status');
-        if (bar) bar.style.width = '100%';
-        if (pct) { pct.textContent = '100%'; pct.style.color = 'var(--accent-green)'; }
-        if (statusEl) statusEl.textContent = 'Complete!';
-
-        // Brief pause to show 100% before rendering results
-        await new Promise(r => setTimeout(r, 400));
-
-        state.stagesCompleted.push(stage);
-        document.querySelector(`[data-step="${stage}"]`).classList.add('completed');
-
-        renderStageResult(stage, data, elapsed);
-        showToast(stageLabel + ' complete');
     }
 
-    function renderStageResult(stage, data, elapsed) {
-        const view = document.getElementById('view-' + stage);
-        const nextStages = ['normalize','phone','deduplicate','validate','enrich','classify','score','compliance','icp','lead_to_account','monitor','health'];
-        const idx = nextStages.indexOf(stage);
-        const nextStage = nextStages[idx + 1];
-        const stageLabels = {phone:'Phone Validation',lead_to_account:'Lead-to-Account',icp:'ICP Scoring',compliance:'Compliance Scan',health:'Health Dashboard'};
-        const nextLabel = nextStage ? (stageLabels[nextStage] || (nextStage.charAt(0).toUpperCase()+nextStage.slice(1))) : '';
-        const nextBtn = nextStage ? `<button class="btn btn-run" onclick="runStage('${nextStage}')">Next: ${nextLabel} &rarr;</button>` : '<span class="badge badge-green" style="font-size:0.9rem;padding:8px 16px;">Pipeline Complete!</span>';
+    function workingHtml(label) {
+        return `
+            <div style="max-width:480px;margin:60px auto;text-align:center;">
+                <div class="spinner" style="width:32px;height:32px;border-width:3px;margin:0 auto 20px;"></div>
+                <h3 style="margin-bottom:6px;">Running ${esc(label)}...</h3>
+                <p style="color:var(--text-dim);font-size:0.8rem;">Working on the server. Steps that look things up online can take up to a minute.</p>
+                <div class="elapsed" style="font-size:1.1rem;font-weight:600;color:var(--accent-blue);margin-top:12px;">0s</div>
+            </div>`;
+    }
 
-        let resultHtml = '';
+    async function callStage(stageKey) {
+        const stage = STAGE_BY_KEY[stageKey];
+        const data = await api(`/api/${encodeURIComponent(state.sessionId)}/${stage.api}`, { method: 'POST' });
+        state.results[stageKey] = data;
+        document.querySelector(`[data-step="${stageKey}"]`).classList.add('completed');
+        return data;
+    }
 
+    async function runStage(stageKey) {
+        if (state.busy || !state.sessionId) return;
+        const stage = STAGE_BY_KEY[stageKey];
+        const view = document.getElementById('view-' + stageKey);
+        state.busy = true;
+        view.dataset.busy = '1';
+        showView(stageKey);
+        view.innerHTML = workingHtml(stage.label);
+        const started = Date.now();
+        const timer = setInterval(() => {
+            const el = view.querySelector('.elapsed');
+            if (el) el.textContent = Math.round((Date.now() - started) / 1000) + 's';
+        }, 500);
+
+        try {
+            const data = await callStage(stageKey);
+            renderStageResult(stageKey, data);
+            showToast(stage.label + ' complete');
+        } catch (err) {
+            view.innerHTML = errorHtml(err.message, err.status) + `
+                <div style="text-align:center;">
+                    ${err.status === 404 ? '' : `<button class="btn btn-run" data-run="${esc(stageKey)}">Try again</button>`}
+                </div>`;
+            if (err.status === 404) showToast('Session ended: load your file again', true);
+        } finally {
+            clearInterval(timer);
+            delete view.dataset.busy;
+            state.busy = false;
+        }
+    }
+
+    const VALIDATION_LABELS = {
+        'valid': 'Valid (mailbox confirmed)',
+        'unknown': 'Well formed, mailbox not confirmed',
+        'invalid': 'Invalid',
+        'role-based': 'Role mailbox (info@, sales@)',
+        'disposable': 'Throwaway provider',
+        'catch-all': 'Catch-all domain',
+        'missing': 'No email on record',
+    };
+
+    function stageBodyHtml(stage, data) {
         if (stage === 'normalize') {
-            resultHtml = `
+            const changes = Object.entries(data.values_changed || {});
+            const examples = data.examples || [];
+            return `
                 <div class="grid grid-4">
-                    <div class="card"><h3>New Columns Added</h3><div class="metric blue">${data.new_columns?.length || 0}</div></div>
-                    <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
+                    ${card('Values Cleaned', data.total_values_changed || 0, 'green')}
+                    ${card('New Columns Added', (data.new_columns || []).length, 'blue')}
+                    ${card('Records', data.records)}
                 </div>
-                <div class="card"><h3>New Columns</h3><p style="color:var(--accent-green);font-size:0.85rem;">${(data.new_columns||[]).join(', ') || 'None'}</p></div>
-            `;
-        } else if (stage === 'phone') {
-            resultHtml = `
-                <div class="grid grid-4">
-                    <div class="card"><h3>Phones Normalized</h3><div class="metric blue">${data.phones_normalized||0}</div></div>
-                    <div class="card"><h3>Valid Phones</h3><div class="metric green">${data.valid_phones||0}</div></div>
-                    <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
-                </div>
-            `;
-        } else if (stage === 'deduplicate') {
+                ${examples.length ? `<div class="card"><h3>Before and after (examples)</h3><div class="table-wrap"><table>
+                    <thead><tr><th>Field</th><th>Before</th><th>After</th></tr></thead><tbody>
+                    ${examples.map(x => `<tr><td>${esc(x.field)}</td><td style="color:var(--accent-red)">${esc(x.before)}</td><td style="color:var(--accent-green)">${esc(x.after)}</td></tr>`).join('')}
+                    </tbody></table></div></div>` : ''}
+                ${changes.length ? `<div class="card"><h3>Values changed per column</h3>${changes.map(([name, count]) =>
+                    barRow(name, num(count) / Math.max(1, num(data.records)) * 100, 'bar-fill-blue', count)).join('')}</div>` : ''}
+                <div class="card"><h3>New Columns</h3><p style="color:var(--accent-green);font-size:0.85rem;">${esc((data.new_columns || []).join(', ') || 'None')}</p>
+                <p style="color:var(--text-dim);font-size:0.75rem;margin-top:6px;">Your original columns are kept. Cleaned copies are added next to them.</p></div>`;
+        }
+        if (stage === 'phone') {
+            return `<div class="grid grid-4">
+                ${card('Numbers Found', data.numbers_found || 0, 'blue')}
+                ${card('Valid Phones', data.valid_phones || 0, 'green')}
+                ${card('Not Valid', data.invalid_phones || 0, data.invalid_phones ? 'red' : '')}
+                ${card('Records', data.records)}
+            </div>`;
+        }
+        if (stage === 'deduplicate') {
             const s = data.stats || {};
-            resultHtml = `
+            const merged = data.merged_examples || [];
+            return `
                 <div class="grid grid-4">
-                    <div class="card"><h3>Records Before</h3><div class="metric">${s.records_before||0}</div></div>
-                    <div class="card"><h3>Exact Clusters</h3><div class="metric red">${s.exact_duplicate_clusters||0}</div></div>
-                    <div class="card"><h3>Fuzzy Pairs</h3><div class="metric yellow">${s.fuzzy_duplicate_pairs||0}</div></div>
-                    <div class="card"><h3>Records After</h3><div class="metric green">${s.records_after||0}</div></div>
+                    ${card('Records Before', s.records_before || 0)}
+                    ${card('Merged Automatically', s.records_merged || 0, 'red', `${s.exact_duplicate_clusters || 0} exact groups, ${(s.fuzzy_auto_merged || 0) + (s.llm_merged || 0)} fuzzy pairs`)}
+                    ${card('Waiting For Review', s.fuzzy_sent_to_review || 0, 'yellow', 'not merged')}
+                    ${card('Records After', s.records_after || 0, 'green')}
                 </div>
-            `;
-        } else if (stage === 'validate') {
+                <div class="card"><h3>How it decides</h3><p style="font-size:0.85rem;color:var(--text-secondary);">
+                    Same email after cleaning: merged. Same company and name similarity of ${esc(s.auto_merge_threshold ?? 92)} or more: merged,
+                    unless the two email addresses differ and the phone numbers do not match. Similarity between ${esc(s.review_threshold ?? 75)} and
+                    ${esc(s.auto_merge_threshold ?? 92)}: held for review. The fullest record survives and blank fields are filled from the copies
+                    (${esc(s.fields_filled_from_duplicates || 0)} filled here).</p></div>
+                ${merged.length ? `<div class="section-title">Merged records (first ${merged.length})</div>${renderTable(merged, data.focus_columns)}` : ''}
+                <div class="section-title">Review queue</div>
+                <div id="review-queue">${reviewQueueHtml(data.review_queue || [])}</div>`;
+        }
+        if (stage === 'validate') {
             const vs = data.validation_summary || {};
-            resultHtml = '<div class="grid grid-4">';
-            for (const [cat, count] of Object.entries(vs)) {
-                const color = cat === 'valid' ? 'green' : (cat === 'invalid' ? 'red' : 'yellow');
-                resultHtml += `<div class="card"><h3>${cat}</h3><div class="metric ${color}">${count}</div></div>`;
-            }
-            resultHtml += '</div>';
-        } else if (stage === 'enrich') {
-            resultHtml = `
+            const cards = Object.entries(vs).map(([cat, count]) => {
+                const color = cat === 'valid' ? 'green' : (cat === 'invalid' || cat === 'disposable' ? 'red' : 'yellow');
+                return card(VALIDATION_LABELS[cat] || cat, count, color);
+            }).join('');
+            return `<div class="grid grid-4">${cards || card('Emails Checked', 0)}</div>
                 <div class="grid grid-4">
-                    <div class="card"><h3>Fields Added</h3><div class="metric green">${data.fields_added||0}</div></div>
-                    <div class="card"><h3>Records Enriched</h3><div class="metric blue">${data.records_enriched||0}</div></div>
-                    <div class="card"><h3>Total Records</h3><div class="metric">${data.records||data.total_records||0}</div></div>
-                </div>
-                ${data.new_columns ? `<div class="card"><h3>New Columns</h3><p style="color:var(--accent-green);font-size:0.85rem;">${data.new_columns.join(', ')}</p></div>` : ''}
-            `;
-        } else if (stage === 'classify') {
-            resultHtml = `
+                    ${card('Domains Looked Up', data.domains_checked || 0, 'blue')}
+                    ${card('Records With A Mail Server', data.mail_server_found || 0, 'green')}
+                </div>`;
+        }
+        if (stage === 'enrich') {
+            return `
                 <div class="grid grid-4">
-                    <div class="card"><h3>Titles Classified</h3><div class="metric green">${data.titles_classified||0}</div></div>
-                    <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
+                    ${card('Domains Looked Up', data.domains_checked || 0, 'blue')}
+                    ${card('Live Websites', data.domains_live || 0, 'green')}
+                    ${card('Records Enriched', data.records_enriched || 0, 'green')}
+                    ${card('Not Reached', data.domains_not_reached || 0, data.domains_not_reached ? 'yellow' : '')}
                 </div>
-            `;
-        } else if (stage === 'score') {
+                ${(data.new_columns || []).length ? `<div class="card"><h3>New Columns</h3><p style="color:var(--accent-green);font-size:0.85rem;">${esc(data.new_columns.join(', '))}</p></div>` : ''}`;
+        }
+        if (stage === 'classify') {
+            return `
+                <div class="grid grid-4">
+                    ${card('Titles Classified', data.titles_classified || 0, 'green')}
+                    ${card('Records', data.records)}
+                    ${card('Local LLM', data.llm === 'on' ? 'On' : 'Off', data.llm === 'on' ? 'green' : '', data.llm === 'on' ? '' : 'rules only')}
+                </div>
+                <div class="grid grid-2">
+                    ${distributionHtml('Seniority', data.seniority_distribution)}
+                    ${distributionHtml('Function', data.function_distribution)}
+                </div>`;
+        }
+        if (stage === 'score') {
             const dims = data.dimensions || {};
             const tiers = data.tier_distribution || {};
             let barsHtml = '';
             for (const [dim, score] of Object.entries(dims)) {
                 if (dim === 'composite') continue;
-                const pct = Math.round(score * 100);
-                barsHtml += `<div class="bar-row"><span class="bar-label">${dim}</span><div class="bar-track"><div class="bar-fill bar-fill-blue" style="width:${pct}%"></div></div><span class="bar-value">${pct}%</span></div>`;
+                barsHtml += barRow(dim, Math.round(num(score) * 100), 'bar-fill-blue');
             }
-            const composite = Math.round((dims.composite||0)*100);
-            barsHtml += `<div class="bar-row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)"><span class="bar-label"><strong>Composite</strong></span><div class="bar-track"><div class="bar-fill bar-fill-green" style="width:${composite}%"></div></div><span class="bar-value"><strong>${composite}%</strong></span></div>`;
-
-            resultHtml = `
+            const composite = Math.round(num(dims.composite) * 100);
+            barsHtml += `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">${barRow('Composite', composite, 'bar-fill-green')}</div>`;
+            const reasons = data.top_reasons || [];
+            return `
                 <div class="grid grid-4">
-                    <div class="card"><h3>AI-Ready</h3><div class="metric green">${tiers['AI-Ready']||0}</div></div>
-                    <div class="card"><h3>Needs Work</h3><div class="metric yellow">${tiers['Needs Work']||0}</div></div>
-                    <div class="card"><h3>Not AI-Ready</h3><div class="metric red">${tiers['Not AI-Ready']||0}</div></div>
-                    <div class="card"><h3>Composite Score</h3><div class="metric blue">${composite}%</div></div>
+                    ${card('AI-Ready', tiers['AI-Ready'] || 0, 'green', 'score 0.80 and up')}
+                    ${card('Needs Work', tiers['Needs Work'] || 0, 'yellow', '0.50 to 0.79')}
+                    ${card('Not AI-Ready', tiers['Not AI-Ready'] || 0, 'red', 'below 0.50')}
+                    ${card('Composite Score', composite + '%', 'blue')}
                 </div>
                 <div class="card"><h3>4-C Rubric Breakdown</h3>${barsHtml}</div>
-            `;
-        } else if (stage === 'compliance') {
+                ${reasons.length ? `<div class="card"><h3>Most common reasons for lost points</h3>${reasons.map(r =>
+                    `<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:0.85rem;"><span class="badge badge-yellow">${esc(r.records)} records</span> <span style="margin-left:8px;">${esc(r.reason)}</span></div>`).join('')}</div>` : ''}`;
+        }
+        if (stage === 'compliance') {
             const r = data.report || {};
-            resultHtml = `
+            const risk = num(r.compliance_risk_score);
+            const findings = r.pii_findings || [];
+            return `
                 <div class="grid grid-4">
-                    <div class="card"><h3>PII Columns Found</h3><div class="metric red">${r.pii_columns_detected||0}</div></div>
-                    <div class="card"><h3>High Risk</h3><div class="metric red">${r.high_risk_columns||0}</div></div>
-                    <div class="card"><h3>GDPR Records</h3><div class="metric yellow">${r.gdpr_records||0}</div><div class="metric-label">${r.gdpr_percentage||0}%</div></div>
-                    <div class="card"><h3>CCPA Records</h3><div class="metric yellow">${r.ccpa_records||0}</div><div class="metric-label">${r.ccpa_percentage||0}%</div></div>
+                    ${card('PII Columns Found', r.pii_columns_detected || 0, 'red')}
+                    ${card('High Risk', r.high_risk_columns || 0, r.high_risk_columns ? 'red' : 'green')}
+                    ${card('GDPR Records', r.gdpr_records || 0, 'yellow', (r.gdpr_percentage || 0) + '%')}
+                    ${card('CCPA Records', r.ccpa_records || 0, 'yellow', (r.ccpa_percentage || 0) + '%')}
                 </div>
                 <div class="card"><h3>Compliance Risk Score</h3>
-                    <div class="metric ${(r.compliance_risk_score||0) > 50 ? 'red' : ((r.compliance_risk_score||0) > 25 ? 'yellow' : 'green')}">${r.compliance_risk_score||0}/100</div>
-                    <div class="progress-bar" style="margin-top:8px;"><div class="progress-fill" style="width:${r.compliance_risk_score||0}%;background:${(r.compliance_risk_score||0)>50?'var(--accent-red)':((r.compliance_risk_score||0)>25?'var(--accent-yellow)':'var(--accent-green)')}"></div></div>
+                    <div class="metric ${risk > 50 ? 'red' : (risk > 25 ? 'yellow' : 'green')}">${esc(risk)}/100</div>
+                    <div class="progress-bar" style="margin-top:8px;"><div class="progress-fill" style="width:${Math.min(100, risk)}%;background:${risk > 50 ? 'var(--accent-red)' : (risk > 25 ? 'var(--accent-yellow)' : 'var(--accent-green)')}"></div></div>
                 </div>
-            `;
-        } else if (stage === 'icp') {
+                ${findings.length ? `<div class="card"><h3>Columns that hold personal data</h3>${findings.map(f =>
+                    `<div style="padding:6px 0;border-bottom:1px solid var(--border);font-size:0.85rem;"><span class="badge badge-${f.pii_severity === 'high' ? 'red' : (f.pii_severity === 'medium' ? 'yellow' : 'blue')}">${esc(f.pii_severity)}</span> <span style="margin-left:8px;">${esc(f.column)}</span></div>`).join('')}</div>` : ''}`;
+        }
+        if (stage === 'icp') {
             const tiers = data.tier_distribution || {};
-            const avg = data.average_icp_score || 0;
-            resultHtml = `
+            const avg = Math.round(num(data.average_icp_score) * 100);
+            return `
                 <div class="grid grid-4">
-                    <div class="card"><h3>Tier A (Ideal)</h3><div class="metric green">${tiers['Tier A']||0}</div></div>
-                    <div class="card"><h3>Tier B (Good)</h3><div class="metric blue">${tiers['Tier B']||0}</div></div>
-                    <div class="card"><h3>Tier C (Moderate)</h3><div class="metric yellow">${tiers['Tier C']||0}</div></div>
-                    <div class="card"><h3>Tier D (Poor)</h3><div class="metric red">${tiers['Tier D']||0}</div></div>
+                    ${card('Tier A (Ideal)', tiers['Tier A'] || 0, 'green')}
+                    ${card('Tier B (Good)', tiers['Tier B'] || 0, 'blue')}
+                    ${card('Tier C (Moderate)', tiers['Tier C'] || 0, 'yellow')}
+                    ${card('Tier D (Poor)', tiers['Tier D'] || 0, 'red')}
                 </div>
                 <div class="card"><h3>Average ICP Score</h3>
-                    <div class="metric blue">${Math.round(avg*100)}%</div>
-                    <div class="progress-bar" style="margin-top:8px;"><div class="progress-fill" style="width:${Math.round(avg*100)}%"></div></div>
-                </div>
-            `;
-        } else if (stage === 'lead_to_account') {
-            resultHtml = `
-                <div class="grid grid-4">
-                    <div class="card"><h3>Leads Matched</h3><div class="metric green">${data.leads_matched||0}</div></div>
-                    <div class="card"><h3>Unique Accounts</h3><div class="metric blue">${data.unique_accounts||0}</div></div>
-                    <div class="card"><h3>Records</h3><div class="metric">${data.records}</div></div>
-                </div>
-            `;
-        } else if (stage === 'monitor') {
+                    <div class="metric blue">${avg}%</div>
+                    <div class="progress-bar" style="margin-top:8px;"><div class="progress-fill" style="width:${avg}%"></div></div>
+                </div>`;
+        }
+        if (stage === 'lead_to_account') {
+            return `<div class="grid grid-4">
+                ${card('Leads Matched', data.leads_matched || 0, 'green')}
+                ${card('Unique Accounts', data.unique_accounts || 0, 'blue')}
+                ${card('Records', data.records)}
+            </div>`;
+        }
+        if (stage === 'monitor') {
             const dr = data.decay_report || {};
             const risk = dr.risk_distribution || {};
-            resultHtml = `
-                <div class="grid grid-4">
-                    <div class="card"><h3>Stale Records</h3><div class="metric red">${dr.stale_records||0}</div><div class="metric-label">${dr.stale_percentage||0}% of dataset</div></div>
-                    <div class="card"><h3>Avg Age (days)</h3><div class="metric yellow">${dr.average_age_days||'N/A'}</div></div>
-                    <div class="card"><h3>Critical Risk</h3><div class="metric red">${risk.critical||0}</div></div>
-                    <div class="card"><h3>Low Risk</h3><div class="metric green">${risk.low||0}</div></div>
-                </div>
-            `;
-        } else if (stage === 'health') {
+            return `<div class="grid grid-4">
+                ${card('Stale Records', dr.stale_records || 0, 'red', (dr.stale_percentage || 0) + '% of dataset')}
+                ${card('Avg Age (days)', dr.average_age_days ?? 'N/A', 'yellow')}
+                ${card('Critical Risk', risk.critical || 0, 'red')}
+                ${card('Low Risk', risk.low || 0, 'green')}
+            </div>`;
+        }
+        if (stage === 'health') {
             const h = data.health || {};
             const grade = h.grade || '?';
-            const gradeColor = grade==='A'?'green':(grade==='B'?'blue':(grade==='C'?'yellow':'red'));
+            const gradeColor = grade === 'A' ? 'green' : (grade === 'B' ? 'blue' : (grade === 'C' ? 'yellow' : 'red'));
             let dimBars = '';
-            for (const dim of ['completeness','validity','uniqueness','freshness','compliance']) {
-                const val = h[dim] || 0;
-                const barColor = val >= 80 ? 'bar-fill-green' : (val >= 60 ? 'bar-fill-yellow' : 'bar-fill-red');
-                dimBars += `<div class="bar-row"><span class="bar-label">${dim}</span><div class="bar-track"><div class="bar-fill ${barColor}" style="width:${val}%"></div></div><span class="bar-value">${val}%</span></div>`;
+            for (const dim of ['completeness', 'validity', 'uniqueness', 'freshness', 'compliance']) {
+                const val = h[dim];
+                if (val === null || val === undefined) {
+                    dimBars += `<div class="bar-row"><span class="bar-label">${dim}</span><div class="bar-track"></div><span class="bar-value" style="min-width:110px;color:var(--text-dim);font-weight:400;">not measured</span></div>`;
+                } else {
+                    dimBars += barRow(dim, val, val >= 80 ? 'bar-fill-green' : (val >= 60 ? 'bar-fill-yellow' : 'bar-fill-red'), val + '%');
+                }
             }
             let issuesHtml = '';
             if (h.issues && h.issues.length) {
-                issuesHtml = '<div class="card" style="margin-top:16px"><h3>Issues</h3>';
-                for (const issue of h.issues) {
-                    const ic = issue.severity==='high'?'red':'yellow';
-                    issuesHtml += `<div style="padding:8px 0;border-bottom:1px solid var(--border);"><span class="badge badge-${ic}">${issue.severity}</span> <span style="margin-left:8px;font-size:0.85rem;">${issue.message}</span></div>`;
-                }
-                issuesHtml += '</div>';
+                issuesHtml = '<div class="card" style="margin-top:16px"><h3>Issues</h3>' + h.issues.map(issue =>
+                    `<div style="padding:8px 0;border-bottom:1px solid var(--border);"><span class="badge badge-${issue.severity === 'high' ? 'red' : 'yellow'}">${esc(issue.severity)}</span> <span style="margin-left:8px;font-size:0.85rem;">${esc(issue.message)}</span></div>`).join('') + '</div>';
             }
-            resultHtml = `
+            return `
                 <div class="grid grid-4">
-                    <div class="card" style="text-align:center;"><h3>Overall Score</h3><div class="metric ${gradeColor}" style="font-size:3rem;">${h.overall||0}</div><div class="metric-label">out of 100</div></div>
-                    <div class="card" style="text-align:center;"><h3>Grade</h3><div class="metric ${gradeColor}" style="font-size:3rem;">${grade}</div></div>
-                    <div class="card"><h3>Issues Found</h3><div class="metric ${h.issue_count?'red':'green'}">${h.issue_count||0}</div></div>
+                    <div class="card" style="text-align:center;"><h3>Overall Score</h3><div class="metric ${gradeColor}" style="font-size:3rem;">${esc(h.overall ?? 0)}</div><div class="metric-label">out of 100</div></div>
+                    <div class="card" style="text-align:center;"><h3>Grade</h3><div class="metric ${gradeColor}" style="font-size:3rem;">${esc(grade)}</div></div>
+                    ${card('Issues Found', h.issue_count || 0, h.issue_count ? 'red' : 'green')}
                 </div>
                 <div class="card"><h3>Dimensional Breakdown</h3>${dimBars}</div>
-                ${issuesHtml}
-            `;
+                ${issuesHtml}`;
         }
-
-        view.innerHTML = `
-            ${resultHtml}
-            ${(data.preview && stage !== 'health') ? `<div class="section-title">Data Preview</div>${renderTable(data.preview || [])}` : ''}
-            <div style="margin-top:20px; text-align:center;">
-                ${nextBtn}
-            </div>
-        `;
+        return '';
     }
 
-    function renderTable(rows) {
+    function renderStageResult(stageKey, data) {
+        const view = document.getElementById('view-' + stageKey);
+        const idx = STAGES.findIndex(s => s.key === stageKey);
+        const next = STAGES[idx + 1];
+        const nextBtn = next
+            ? `<button class="btn btn-run" data-run="${esc(next.key)}">Next: ${esc(next.label)} &rarr;</button>`
+            : `<span class="badge badge-green" style="font-size:0.9rem;padding:8px 16px;">Pipeline complete</span>
+               <a class="btn btn-run" style="margin-left:12px;" href="/api/${encodeURIComponent(state.sessionId)}/download?format=csv">Download cleaned CSV</a>`;
+
+        view.innerHTML = `
+            ${stageBodyHtml(stageKey, data)}
+            ${notesHtml(data.notes)}
+            ${(data.preview && stageKey !== 'health') ? `<div class="section-title">Data Preview</div>${renderTable(data.preview, data.focus_columns)}` : ''}
+            <div style="margin-top:20px; text-align:center;">
+                <span style="color:var(--text-dim);font-size:0.75rem;margin-right:12px;">Took ${esc(data.elapsed_seconds ?? '?')}s</span>
+                <button class="btn btn-secondary" data-run="${esc(stageKey)}">Run again</button>
+                ${nextBtn}
+            </div>`;
+    }
+
+    // ---------------------------------------------------------------- Review queue
+    function reviewQueueHtml(items) {
+        if (!items.length) return '<p style="color:var(--text-dim);font-size:0.85rem;">Nothing is waiting for review.</p>';
+        return items.map(item => {
+            const a = item.record_a || {}, b = item.record_b || {};
+            const fields = Array.from(new Set([...Object.keys(a), ...Object.keys(b)])).filter(f => (a[f] ?? '') !== '' || (b[f] ?? '') !== '').slice(0, 8);
+            const rows = fields.map(f => {
+                const same = String(a[f] ?? '').toLowerCase() === String(b[f] ?? '').toLowerCase();
+                return `<tr><td style="color:var(--text-dim)">${esc(f)}</td><td>${esc(a[f] ?? '')}</td><td style="${same ? '' : 'color:var(--accent-yellow)'}">${esc(b[f] ?? '')}</td></tr>`;
+            }).join('');
+            return `<div class="card pair" data-pair="${esc(item.id)}">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:12px;flex-wrap:wrap;">
+                    <div style="font-size:0.85rem;"><span class="badge badge-yellow">${esc(item.similarity)}% similar</span> <span style="margin-left:8px;color:var(--text-secondary);">${esc(item.reason || '')}</span></div>
+                    <div>
+                        <button class="btn btn-run btn-sm" data-decide="merged" data-item="${esc(item.id)}">Same person: merge</button>
+                        <button class="btn btn-secondary btn-sm" data-decide="not_duplicate" data-item="${esc(item.id)}">Different people: keep both</button>
+                    </div>
+                </div>
+                <div class="table-wrap"><table><thead><tr><th>Field</th><th>Record A</th><th>Record B</th></tr></thead><tbody>${rows}</tbody></table></div>
+            </div>`;
+        }).join('');
+    }
+
+    async function decideReview(itemId, decision, button) {
+        const cardEl = button.closest('.pair');
+        cardEl.querySelectorAll('button').forEach(b => b.disabled = true);
+        try {
+            const result = await api(`/api/${encodeURIComponent(state.sessionId)}/review-queue/decide`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: itemId, decision }),
+            });
+            const text = result.merged ? `Merged. The list now has ${result.records} records.`
+                : (decision === 'merged' ? (result.error || 'Nothing was merged.') : 'Kept as two separate records.');
+            cardEl.innerHTML = `<p style="font-size:0.85rem;color:var(--accent-green);">${esc(text)}</p>`;
+            const stored = state.results.deduplicate;
+            if (stored && stored.review_queue) stored.review_queue = stored.review_queue.filter(i => i.id !== itemId);
+        } catch (err) {
+            cardEl.querySelectorAll('button').forEach(b => b.disabled = false);
+            showToast(err.message, true);
+        }
+    }
+
+    // ---------------------------------------------------------------- Table
+    const HIDDEN_BY_DEFAULT = ['_normalized', '_canonical', '_clean'];
+
+    function renderTable(rows, focus) {
         if (!rows || !rows.length) return '<p style="color:var(--text-dim)">No data</p>';
-        const cols = Object.keys(rows[0]).filter(c =>
-            !c.includes('_normalized') && !c.includes('_canonical') && !c.includes('_clean') && c !== 'domain_live' && c !== 'http_status'
-        ).slice(0, 10);
+        const all = Object.keys(rows[0]);
+        const first = (focus || []).filter(c => all.includes(c));
+        const rest = all.filter(c => !first.includes(c) && !HIDDEN_BY_DEFAULT.some(s => c.endsWith(s)));
+        const cols = [...first, ...rest].slice(0, Math.max(10, first.length));
 
         let html = '<div class="table-wrap"><table><thead><tr>';
-        cols.forEach(c => html += `<th>${c}</th>`);
+        cols.forEach(c => html += `<th>${esc(c)}</th>`);
         html += '</tr></thead><tbody>';
 
         rows.slice(0, 15).forEach(row => {
             html += '<tr>';
             cols.forEach(c => {
-                let val = row[c];
-                if (val === null || val === undefined) val = '<span style="color:var(--text-dim)">-</span>';
-                else if (c === 'tier') {
-                    const cls = val === 'AI-Ready' ? 'badge-green' : (val === 'Needs Work' ? 'badge-yellow' : 'badge-red');
-                    val = `<span class="badge ${cls}">${val}</span>`;
+                const raw = row[c];
+                let cell;
+                if (raw === null || raw === undefined || raw === '') {
+                    cell = '<span style="color:var(--text-dim)">-</span>';
+                } else if (c === 'tier') {
+                    const cls = raw === 'AI-Ready' ? 'badge-green' : (raw === 'Needs Work' ? 'badge-yellow' : 'badge-red');
+                    cell = `<span class="badge ${cls}">${esc(raw)}</span>`;
                 } else if (c === 'email_category') {
-                    const cls = val === 'valid' ? 'badge-green' : (val === 'invalid' ? 'badge-red' : 'badge-yellow');
-                    val = `<span class="badge ${cls}">${val}</span>`;
-                } else if (c === 'composite' || c === 'deliverability_score') {
-                    val = parseFloat(val).toFixed(2);
+                    const cls = raw === 'valid' ? 'badge-green' : (raw === 'invalid' || raw === 'disposable' ? 'badge-red' : 'badge-yellow');
+                    cell = `<span class="badge ${cls}">${esc(raw)}</span>`;
+                } else if (['composite', 'deliverability_score', 'completeness', 'consistency', 'connectedness', 'currentness'].includes(c)) {
+                    const n = parseFloat(raw);
+                    cell = Number.isFinite(n) ? n.toFixed(2) : esc(raw);
                 } else if (c === 'decay_risk') {
-                    const cls = val === 'low' ? 'badge-green' : (val === 'critical' ? 'badge-red' : 'badge-yellow');
-                    val = `<span class="badge ${cls}">${val}</span>`;
+                    const cls = raw === 'low' ? 'badge-green' : (raw === 'critical' ? 'badge-red' : 'badge-yellow');
+                    cell = `<span class="badge ${cls}">${esc(raw)}</span>`;
                 } else if (c === 'icp_tier') {
-                    const cls = val === 'Tier A' ? 'badge-green' : (val === 'Tier B' ? 'badge-blue' : (val === 'Tier C' ? 'badge-yellow' : 'badge-red'));
-                    val = `<span class="badge ${cls}">${val}</span>`;
+                    const cls = raw === 'Tier A' ? 'badge-green' : (raw === 'Tier B' ? 'badge-blue' : (raw === 'Tier C' ? 'badge-yellow' : 'badge-red'));
+                    cell = `<span class="badge ${cls}">${esc(raw)}</span>`;
                 } else if (c === 'gdpr_flag' || c === 'ccpa_flag') {
-                    val = val ? '<span class="badge badge-red">Yes</span>' : '<span class="badge badge-green">No</span>';
+                    const yes = raw === true || String(raw).toLowerCase() === 'true';
+                    cell = yes ? '<span class="badge badge-yellow">Yes</span>' : '<span class="badge badge-green">No</span>';
                 } else if (c === 'icp_score') {
-                    val = (parseFloat(val) * 100).toFixed(0) + '%';
+                    const n = parseFloat(raw);
+                    cell = Number.isFinite(n) ? (n * 100).toFixed(0) + '%' : esc(raw);
                 } else {
-                    val = String(val).substring(0, 35);
+                    const text = typeof raw === 'object' ? JSON.stringify(raw) : String(raw);
+                    cell = text.length > 48 ? `<span title="${esc(text)}">${esc(text.substring(0, 46))}...</span>` : esc(text);
                 }
-                html += `<td>${val}</td>`;
+                html += `<td>${cell}</td>`;
             });
             html += '</tr>';
         });
         html += '</tbody></table></div>';
+        if (rows.length > 15 || all.length > cols.length) {
+            html += `<p style="color:var(--text-dim);font-size:0.75rem;margin-top:6px;">Showing ${Math.min(15, rows.length)} rows and ${cols.length} of ${all.length} columns. Download the CSV for everything.</p>`;
+        }
         return html;
     }
 
-    function showToast(msg) {
-        toast.textContent = msg;
-        toast.style.display = 'block';
-        setTimeout(() => toast.style.display = 'none', 3000);
+    // ---------------------------------------------------------------- Run all
+    function runAllSummaryLine(key, r) {
+        if (key === 'normalize') return `${r.total_values_changed || 0} values cleaned`;
+        if (key === 'phone') return `${r.valid_phones || 0} valid of ${r.numbers_found || 0}`;
+        if (key === 'deduplicate') return `${r.duplicates_found || 0} merged, ${(r.stats || {}).fuzzy_sent_to_review || 0} to review`;
+        if (key === 'validate') return Object.entries(r.validation_summary || {}).map(([k, v]) => `${v} ${k}`).join(', ') || 'no email column';
+        if (key === 'enrich') return `${r.domains_live || 0} live of ${r.domains_checked || 0} looked up`;
+        if (key === 'classify') return `${r.titles_classified || 0} titles`;
+        if (key === 'score') return Object.entries(r.tier_distribution || {}).map(([k, v]) => `${v} ${k}`).join(', ');
+        if (key === 'compliance') return `${(r.report || {}).pii_columns_detected || 0} PII columns`;
+        if (key === 'icp') return `average ${Math.round(num(r.average_icp_score) * 100)}%`;
+        if (key === 'lead_to_account') return `${r.unique_accounts || 0} accounts`;
+        if (key === 'monitor') return `${(r.decay_report || {}).stale_records || 0} stale`;
+        if (key === 'health') return `Grade ${(r.health || {}).grade || '?'}, score ${(r.health || {}).overall ?? 0}`;
+        return 'Done';
     }
 
-    // Run All Steps — single click auto-pipeline
-    const RUN_ALL_STEPS = [
-        { key: 'normalize', label: 'Normalize' },
-        { key: 'validate', label: 'Validate Emails' },
-        { key: 'deduplicate', label: 'Deduplicate' },
-        { key: 'enrich', label: 'Enrich' },
-        { key: 'score', label: 'Data Quality Score' },
-        { key: 'classify_industry', label: 'Industry Classification' },
-        { key: 'buyer_persona', label: 'Buyer Persona' },
-        { key: 'standardize_titles', label: 'Title Standardization' },
-        { key: 'phone_intel', label: 'Phone Intelligence' },
-        { key: 'bounce_prediction', label: 'Bounce Prediction' },
-        { key: 'health_scan', label: 'Health Center Scan' },
-    ];
-
     async function runAllSteps() {
-        if (!state.sessionId) return;
-
-        // Switch to a run-all view
+        if (!state.sessionId || state.busy) return;
+        state.busy = true;
         const view = document.getElementById('view-profile');
         showView('profile');
         document.getElementById('page-title').textContent = 'Running Full Pipeline';
-        document.getElementById('page-desc').textContent = 'Executing all steps automatically...';
-
-        let stepsHtml = RUN_ALL_STEPS.map((s, i) => `
-            <div class="run-all-step" id="ra-step-${s.key}">
-                <div class="step-icon">${i+1}</div>
-                <div class="step-label">${s.label}</div>
-                <div class="step-result" id="ra-result-${s.key}">Pending</div>
-            </div>
-        `).join('');
+        document.getElementById('page-desc').textContent = 'Each step runs on the server, one after the other';
 
         view.innerHTML = `
             <div class="run-all-container">
@@ -903,107 +1134,94 @@
                         <div class="progress-fill" id="ra-progress" style="width:0%"></div>
                     </div>
                     <div id="ra-status" style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:16px;">Starting pipeline...</div>
-                    ${stepsHtml}
+                    ${STAGES.map((s, i) => `
+                        <div class="run-all-step" id="ra-step-${s.key}">
+                            <div class="step-icon">${i + 1}</div>
+                            <div class="step-label">${esc(s.label)}</div>
+                            <div class="step-result" id="ra-result-${s.key}">Waiting</div>
+                        </div>`).join('')}
                 </div>
                 <div id="ra-summary" style="margin-top:16px;"></div>
-            </div>
-        `;
+            </div>`;
 
-        // Call the run-all API
-        const statusEl = document.getElementById('ra-status');
-
-        // Simulate progress while waiting
-        let progress = 0;
-        const progressInterval = setInterval(() => {
-            const bar = document.getElementById('ra-progress');
-            if (!bar) { clearInterval(progressInterval); return; }
-            progress = Math.min(progress + 0.8, 90);
-            bar.style.width = progress + '%';
-
-            // Animate which step is "running"
-            const stepIdx = Math.min(Math.floor(progress / (90 / RUN_ALL_STEPS.length)), RUN_ALL_STEPS.length - 1);
-            for (let i = 0; i < RUN_ALL_STEPS.length; i++) {
-                const el = document.getElementById('ra-step-' + RUN_ALL_STEPS[i].key);
-                const resEl = document.getElementById('ra-result-' + RUN_ALL_STEPS[i].key);
-                if (i < stepIdx) {
-                    el.classList.add('done'); el.classList.remove('running');
-                    if (resEl.textContent === 'Pending') resEl.textContent = 'Done';
-                } else if (i === stepIdx) {
-                    el.classList.add('running'); el.classList.remove('done');
-                    resEl.textContent = 'Running...';
-                }
-            }
-            if (statusEl) statusEl.textContent = `Running ${RUN_ALL_STEPS[stepIdx]?.label || ''}...`;
-        }, 300);
-
-        const startTime = Date.now();
-        const res = await fetch(`/api/${state.sessionId}/run-all`, { method: 'POST' });
-        clearInterval(progressInterval);
-        const data = await res.json();
-        const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-
-        // Fill in the progress to 100%
-        const bar = document.getElementById('ra-progress');
-        if (bar) bar.style.width = '100%';
-
-        // Update each step status from response
-        const results = data.results || {};
-        const errs = data.errors || [];
-        const errKeys = errs.map(e => e.step);
-
-        for (const s of RUN_ALL_STEPS) {
+        const started = Date.now();
+        const errors = [];
+        let sessionLost = false;
+        for (let i = 0; i < STAGES.length; i++) {
+            const s = STAGES[i];
             const el = document.getElementById('ra-step-' + s.key);
             const resEl = document.getElementById('ra-result-' + s.key);
-            if (errKeys.includes(s.key)) {
-                el.classList.add('error'); el.classList.remove('running', 'done');
-                const errMsg = errs.find(e => e.step === s.key)?.error || 'Error';
-                resEl.textContent = errMsg.substring(0, 50);
-                resEl.style.color = 'var(--accent-red)';
-            } else {
-                el.classList.add('done'); el.classList.remove('running');
-                // Show key metric
-                const r = results[s.key] || {};
-                if (s.key === 'normalize') resEl.textContent = `${(r.new_columns||[]).length} columns added`;
-                else if (s.key === 'validate') resEl.textContent = JSON.stringify(r.validation_summary || {}).substring(0, 40);
-                else if (s.key === 'deduplicate') resEl.textContent = `${r.duplicates_found||0} duplicates removed`;
-                else if (s.key === 'enrich') resEl.textContent = `${r.fields_added||0} fields, ${r.records_enriched||0} records`;
-                else if (s.key === 'score') resEl.textContent = JSON.stringify(r.tier_distribution || {}).substring(0, 40);
-                else if (s.key === 'health_scan') resEl.textContent = `Grade: ${r.health_grade||'?'}, Score: ${r.overall_score||0}`;
-                else resEl.textContent = 'Done';
+            el.classList.add('running');
+            resEl.textContent = 'Running...';
+            document.getElementById('ra-status').textContent = `Running ${s.label} (${i + 1} of ${STAGES.length})...`;
+            try {
+                const data = await callStage(s.key);
+                renderStageResult(s.key, data);
+                el.classList.remove('running'); el.classList.add('done');
+                resEl.textContent = runAllSummaryLine(s.key, data);
                 resEl.style.color = 'var(--accent-green)';
+            } catch (err) {
+                errors.push({ step: s.label, error: err.message });
+                el.classList.remove('running'); el.classList.add('error');
+                resEl.textContent = err.message.substring(0, 80);
+                resEl.style.color = 'var(--accent-red)';
+                if (err.status === 404) { sessionLost = true; break; }
             }
+            document.getElementById('ra-progress').style.width = Math.round((i + 1) / STAGES.length * 100) + '%';
         }
 
-        // Mark all sidebar steps as complete
-        const sidebarSteps = ['normalize','phone','deduplicate','validate','enrich','classify','score','compliance','icp','lead_to_account','monitor','health'];
-        for (const s of sidebarSteps) {
-            document.querySelector(`[data-step="${s}"]`)?.classList.add('completed');
+        const elapsed = ((Date.now() - started) / 1000).toFixed(1);
+        const done = STAGES.length - errors.length;
+        const health = (state.results.health || {}).health || {};
+        const lastData = state.results.health || state.results.monitor || {};
+        const records = (state.results.deduplicate || {}).records_after ?? lastData.records ?? '';
+        const allNotes = [];
+        for (const s of STAGES) {
+            for (const note of ((state.results[s.key] || {}).notes || [])) allNotes.push(`${s.label}: ${note}`);
         }
 
-        // Summary
-        if (statusEl) {
-            statusEl.innerHTML = data.pipeline_complete
-                ? `<span style="color:var(--accent-green); font-weight:600;">Pipeline complete!</span> ${data.steps_completed}/${data.steps_total} steps in ${elapsed}s`
-                : `<span style="color:var(--accent-yellow); font-weight:600;">Pipeline finished with ${errs.length} error(s)</span>`;
-        }
+        document.getElementById('ra-status').innerHTML = sessionLost
+            ? '<span style="color:var(--accent-red); font-weight:600;">The session ended before the run finished.</span> Load your file again.'
+            : (errors.length
+                ? `<span style="color:var(--accent-yellow); font-weight:600;">Finished with ${errors.length} step(s) that failed.</span> The other steps ran.`
+                : `<span style="color:var(--accent-green); font-weight:600;">Pipeline complete.</span> ${done} of ${STAGES.length} steps in ${elapsed}s`);
 
-        const summaryEl = document.getElementById('ra-summary');
-        if (summaryEl) {
-            summaryEl.innerHTML = `
-                <div class="card">
-                    <h3>Pipeline Summary</h3>
-                    <div class="grid grid-4">
-                        <div><div class="metric green">${data.steps_completed}</div><div class="metric-label">Steps Completed</div></div>
-                        <div><div class="metric blue">${data.final_records}</div><div class="metric-label">Final Records</div></div>
-                        <div><div class="metric purple">${data.final_columns}</div><div class="metric-label">Final Columns</div></div>
-                        <div><div class="metric">${elapsed}s</div><div class="metric-label">Total Time</div></div>
-                    </div>
+        const sid = encodeURIComponent(state.sessionId);
+        document.getElementById('ra-summary').innerHTML = `
+            <div class="card">
+                <h3>Pipeline Summary</h3>
+                <div class="grid grid-4">
+                    <div><div class="metric green">${done}/${STAGES.length}</div><div class="metric-label">Steps Completed</div></div>
+                    <div><div class="metric blue">${esc(records)}</div><div class="metric-label">Final Records</div></div>
+                    <div><div class="metric purple">${esc(health.grade || '?')}</div><div class="metric-label">Health Grade</div></div>
+                    <div><div class="metric">${elapsed}s</div><div class="metric-label">Total Time</div></div>
                 </div>
-            `;
-        }
+                ${sessionLost ? '' : `<div style="text-align:center;margin-top:8px;">
+                    <a class="btn btn-run" href="/api/${sid}/download?format=csv">Download cleaned CSV</a>
+                    <button class="btn btn-secondary" data-goto="deduplicate" style="margin-left:8px;">See duplicates and review queue</button>
+                    <button class="btn btn-secondary" data-goto="health" style="margin-left:8px;">Health dashboard</button>
+                </div>`}
+            </div>
+            ${notesHtml(allNotes)}`;
 
-        showToast(`Pipeline complete: ${data.steps_completed}/${data.steps_total} steps`);
+        state.busy = false;
+        showToast(errors.length ? `Finished: ${done} of ${STAGES.length} steps ran` : 'Pipeline complete', errors.length > 0);
     }
+
+    // ---------------------------------------------------------------- Deep links
+    // /?sample=1 loads the sample list. Add &run=all to run every step, or &run=<step> for one
+    // step, and &view=<step> to finish on a given screen. Handy for sharing a link to the demo.
+    (async () => {
+        const params = new URLSearchParams(window.location.search);
+        if (!params.has('sample')) return;
+        if (!(await loadSample())) return;
+        const run = params.get('run');
+        if (run === 'all') await runAllSteps();
+        else if (run && STAGE_BY_KEY[run]) await runStage(run);
+        const view = params.get('view');
+        if (view && document.getElementById('view-' + view)) showView(view);
+        document.body.dataset.ready = '1';
+    })();
     </script>
 </body>
 </html>

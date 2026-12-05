@@ -1,24 +1,39 @@
-"""FastAPI web application — the interactive platform UI."""
+"""FastAPI web application: the interactive platform UI and the JSON API behind it."""
 
 from __future__ import annotations
 
+import contextvars
+import io
 import json
+import logging
+import math
+import os
+import re
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
 import pandas as pd
-from fastapi import FastAPI, File, UploadFile, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi import Depends, FastAPI, File, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import JSONResponse as _BaseJSONResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from engine.ingest import load_file, profile_dataset
+from engine import columns as engine_columns
+from engine.config import ConfigError, load_config
+from engine.dnsutil import HAS_DNS
+from engine.sample import load_sample as load_sample_data
+
+from engine.ingest import SUPPORTED_FORMATS, DataLoadError, load_file, profile_dataset
 from engine.normalize import normalize_dataframe
 from engine.dedupe import deduplicate, lead_to_account_match
 from engine.scoring import score_dataset
 from engine.validate import validate_dataframe, check_dmarc_spf_dkim
 from engine.enrich import enrich_dataframe
-from engine.llm import classify_titles_batch
+from engine.llm import adjudicate_match, classify_titles_batch, llm_status
 from engine.monitor import detect_stale_records, generate_decay_report
 from engine.audit import AuditLog
 from engine.compliance import apply_compliance, mask_column, detect_pii_columns
@@ -58,7 +73,7 @@ from engine.ai_columns import (
 from engine.signals import SignalEngine
 from engine.export_formats import (
     export_csv, export_json, export_jsonl, export_sql_inserts,
-    export_hubspot_ready, export_salesforce_ready, get_export_summary,
+    export_hubspot_ready, export_salesforce_ready, export_webhook_payload, get_export_summary,
 )
 from engine.sandbox import SandboxManager
 from engine.dedup_stats import DedupStats
@@ -142,257 +157,577 @@ from engine.csv_enrichment import CSVEnrichmentPipeline
 from engine.org_chart import OrgChartManager
 from engine.compliance_docs import ComplianceDocGenerator
 
-app = FastAPI(title="AI-Data Governance Engine", version="0.1.0")
+# --- Limits (all can be changed with environment variables) ---------------------------
+MAX_UPLOAD_MB = float(os.environ.get("FORGE_MAX_UPLOAD_MB", "10"))
+MAX_ROWS = int(os.environ.get("FORGE_MAX_ROWS", "20000"))
+MAX_SESSIONS = int(os.environ.get("FORGE_MAX_SESSIONS", "20"))
+SESSION_IDLE_MINUTES = float(os.environ.get("FORGE_SESSION_IDLE_MINUTES", "120"))
+ENRICH_BUDGET_SECONDS = float(os.environ.get("FORGE_ENRICH_BUDGET_SECONDS", "40"))
+VALIDATE_BUDGET_SECONDS = float(os.environ.get("FORGE_VALIDATE_BUDGET_SECONDS", "25"))
+CLIENT_COOKIE = "forge_client"
+
+log = logging.getLogger("engine.web")
+
+
+class BadRequest(Exception):
+    """The request cannot be used as sent. The message is shown to the caller."""
+
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def _clean(value):
+    """Make a value safe for strict JSON: no NaN or infinity, no numpy or pandas scalar types."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return None if (math.isnan(value) or math.isinf(value)) else value
+    if isinstance(value, dict):
+        return {str(k): _clean(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_clean(v) for v in value]
+    if isinstance(value, pd.DataFrame):
+        return _clean(value.to_dict(orient="records"))
+    if isinstance(value, pd.Series):
+        return _clean(value.tolist())
+    if hasattr(value, "item") and not isinstance(value, (bytes, bytearray)):  # numpy scalar
+        try:
+            return _clean(value.item())
+        except (ValueError, TypeError, AttributeError):
+            pass
+    if hasattr(value, "tolist"):  # numpy array
+        try:
+            return _clean(value.tolist())
+        except (ValueError, TypeError):
+            pass
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if hasattr(value, "isoformat"):
+        try:
+            return value.isoformat()
+        except (TypeError, ValueError):
+            pass
+    return str(value)
+
+
+class JSONResponse(_BaseJSONResponse):
+    """JSON response that never fails on NaN, numpy numbers, timestamps or sets."""
+
+    def render(self, content) -> bytes:
+        return json.dumps(_clean(content), ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8")
 
 
 def _safe_json(obj) -> dict | list | str:
-    """Make an object safe for JSON serialization (handle NaN, inf, etc.)."""
-    import math
-    serialized = json.dumps(obj, default=str)
-    # Replace NaN/Infinity which are invalid JSON
-    serialized = serialized.replace(": NaN", ": null").replace(": Infinity", ": null").replace(": -Infinity", ": null")
-    return json.loads(serialized)
+    """Make an object safe for JSON serialization (handle NaN, inf, numpy types)."""
+    return _clean(obj)
 
-# In-memory session store (for demo — production would use Redis/DB)
+
+class Body(dict):
+    """A JSON request body. Reading a key that was not sent gives a clear 400, not a crash."""
+
+    def __missing__(self, key):
+        raise BadRequest(f"Missing required field: '{key}'")
+
+
+async def _body(request: Request) -> Body:
+    """Read the JSON body of a request. No body means no fields; anything but a JSON object is refused."""
+    raw = await request.body()
+    if not raw or not raw.strip():
+        return Body()
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise BadRequest("The request body is not valid JSON.") from None
+    if not isinstance(data, dict):
+        raise BadRequest('The request body must be a JSON object, for example {"field": "value"}.')
+    return Body(data)
+
+
+# --- Sessions -------------------------------------------------------------------------
+# Uploaded lists live in memory only. Nothing is written to disk and everything is gone
+# when the server restarts. Each session is reached only by its own id.
 sessions: dict[str, dict] = {}
 
-# Global suppression list (shared across sessions)
-suppression_list = SuppressionList()
+# Which workspace the current request belongs to. Set for every request by the middleware.
+_workspace: contextvars.ContextVar[str] = contextvars.ContextVar("forge_workspace", default="local")
+_PER_SESSION: list["PerSession"] = []
 
-# Global verification cache
-verification_cache = VerificationCache()
 
-# Global identity graph
-identity_graph = IdentityGraph()
+class PerSession:
+    """One instance of a helper per session, created the first time it is used.
 
-# Global rollback managers (per session, created on load)
+    The managers below (suppression list, review queue, audit trails and so on)
+    hold data. With one shared copy, one visitor of a hosted demo could see what
+    another visitor added. This wrapper hands each session its own copy.
+    """
+
+    def __init__(self, factory):
+        object.__setattr__(self, "_factory", factory)
+        object.__setattr__(self, "_instances", {})
+        _PER_SESSION.append(self)
+
+    def _current(self):
+        key = _workspace.get()
+        instances = object.__getattribute__(self, "_instances")
+        if key not in instances:
+            instances[key] = object.__getattribute__(self, "_factory")()
+        return instances[key]
+
+    def _drop(self, key: str) -> None:
+        object.__getattribute__(self, "_instances").pop(key, None)
+
+    def __getattr__(self, name):
+        return getattr(self._current(), name)
+
+    def __setattr__(self, name, value):
+        setattr(self._current(), name, value)
+
+    def __len__(self):
+        return len(self._current())
+
+    def __iter__(self):
+        return iter(self._current())
+
+    def __contains__(self, item):
+        return item in self._current()
+
+    def __getitem__(self, item):
+        return self._current()[item]
+
+
+def _drop_session(session_id: str) -> None:
+    """Forget a session and everything held for it."""
+    sessions.pop(session_id, None)
+    rollback_managers.pop(session_id, None)
+    for proxy in _PER_SESSION:
+        proxy._drop(session_id)
+
+
+def _make_room() -> None:
+    """Keep memory bounded: drop idle sessions, then the least recently used ones."""
+    now = time.time()
+    for sid in [s for s, data in sessions.items()
+                if now - data.get("last_used", now) > SESSION_IDLE_MINUTES * 60]:
+        _drop_session(sid)
+    while len(sessions) >= MAX_SESSIONS:
+        oldest = min(sessions, key=lambda s: sessions[s].get("last_used", 0))
+        _drop_session(oldest)
+
+
+def _new_session(df: pd.DataFrame, source: str, request: Request) -> tuple[str, dict]:
+    """Register a freshly loaded list and return (session id, profile)."""
+    _make_room()
+    session_id = uuid.uuid4().hex[:16]
+    profile = profile_dataset(df)
+    sessions[session_id] = {
+        "df_original": df.copy(),
+        "df_current": df.copy(),
+        "profile": profile,
+        "audit": AuditLog(),
+        "stages_completed": [],
+        "stats": {},
+        "source": source,
+        "owner": getattr(request.state, "client_id", None),
+        "created": time.time(),
+        "last_used": time.time(),
+    }
+    # Each snapshot is a copy of the list: keep fewer of them for big lists
+    manager = RollbackManager(max_snapshots=20 if len(df) <= 2000 else 10 if len(df) <= 10000 else 5)
+    manager.save(df, "initial_load", {"source": source})
+    rollback_managers[session_id] = manager
+    return session_id, profile
+
+
+def _mark(session: dict, stage: str) -> None:
+    """Record that a stage ran (once, however many times it is re-run)."""
+    if stage not in session["stages_completed"]:
+        session["stages_completed"].append(stage)
+
+
+def _preview(df: pd.DataFrame, rows: int = 10) -> list[dict]:
+    return _clean(df.head(rows).to_dict(orient="records"))
+
+
+def _snapshot(session_id: str, df: pd.DataFrame, label: str) -> None:
+    manager = rollback_managers.get(session_id)
+    if manager is not None:
+        manager.save(df, label)
+
+
+async def _require_session(request: Request) -> None:
+    """Every route with a session id in its path answers 404 for an id that is not live."""
+    session_id = request.path_params.get("session_id")
+    if session_id is None:
+        return
+    session = sessions.get(session_id)
+    if session is None:
+        raise BadRequest(
+            "Session not found. Lists are kept in memory only, so a session ends when the server "
+            "restarts or after a long idle time. Load your file again to continue.", 404)
+    session["last_used"] = time.time()
+    _workspace.set(session_id)
+
+
+app = FastAPI(
+    title="AI-Data Governance Engine",
+    version="0.1.0",
+    description="Clean, deduplicate, validate, enrich and score contact lists. "
+                "Start with POST /api/load-sample or POST /api/upload, then call the stage "
+                "endpoints with the session id you get back.",
+    dependencies=[Depends(_require_session)],
+)
+
+
+def _error(status: int, message: str, **extra) -> JSONResponse:
+    return JSONResponse({"error": message, "status": "error", **extra}, status_code=status)
+
+
+def _take_problems(df: pd.DataFrame) -> list[str]:
+    """Reasons a toolkit step could not do what was asked.
+
+    The modules leave them on the list under a key ending in "error" (a missing column, an
+    unknown operator). They are read once and removed, so a later request does not repeat them.
+    """
+    found = []
+    for key in [k for k in df.attrs if str(k) == "error" or str(k).endswith("_error")]:
+        value = df.attrs.pop(key)
+        if value:
+            found.append(str(value))
+    return found
+
+
+def _report(df: pd.DataFrame, payload: dict, applied: bool = True) -> JSONResponse:
+    """Answer for a toolkit step: problems are shown, and nothing applied means a 400, not a quiet ok."""
+    problems = _take_problems(df)
+    if problems and not applied:
+        return _error(400, " ".join(problems), problems=problems)
+    if problems:
+        payload = {**payload, "problems": problems}
+    return JSONResponse(_safe_json(payload))
+
+
+_INPUT_ERRORS = (KeyError, TypeError, ValueError, AttributeError, IndexError)
+_CHANGING_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+_HISTORY_OPERATIONS = ("undo", "redo", "rollback")
+
+
+@app.middleware("http")
+async def _scope_and_errors(request: Request, call_next):
+    """Pick the caller's workspace, and turn every failure into a plain JSON answer."""
+    client_id = request.cookies.get(CLIENT_COOKIE)
+    new_client = not client_id or len(client_id) > 64
+    if new_client:
+        client_id = uuid.uuid4().hex
+    request.state.client_id = client_id
+
+    parts = request.url.path.split("/")
+    named = parts[2] if len(parts) > 3 and parts[1] == "api" else None
+    for candidate in (named, request.headers.get("x-session-id"), request.query_params.get("session_id")):
+        if candidate and candidate in sessions:
+            _workspace.set(candidate)
+            break
+    else:
+        _workspace.set(f"client:{client_id}")
+
+    try:
+        response = await call_next(request)
+    except BadRequest as exc:
+        response = _error(exc.status_code, exc.message)
+    except DataLoadError as exc:
+        response = _error(400, str(exc))
+    except ConfigError as exc:
+        response = _error(500, f"Server configuration problem: {exc}")
+    except Exception as exc:  # last line of defence: never answer with a bare 500 page
+        detail = f"{type(exc).__name__}: {exc}"[:300]
+        if isinstance(exc, _INPUT_ERRORS) and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            response = _error(422, "This request could not be processed with the values sent. "
+                                   "Check the field names and types.", detail=detail)
+        else:
+            log.exception("Unhandled error on %s %s", request.method, request.url.path)
+            response = _error(500, "Something went wrong on the server while handling this request.",
+                              detail=detail)
+
+    # Keep undo honest: after any request that may have changed a session's list, save the new
+    # state. An unchanged list adds nothing, so one undo steps back exactly one change.
+    if (named and named in sessions and request.method in _CHANGING_METHODS
+            and response.status_code < 400 and parts[3] not in _HISTORY_OPERATIONS):
+        try:
+            await run_in_threadpool(_snapshot, named, sessions[named]["df_current"], "/".join(parts[3:]))
+        except Exception:
+            log.exception("Could not save an undo snapshot for %s", request.url.path)
+
+    if new_client:
+        response.set_cookie(CLIENT_COOKIE, client_id, max_age=30 * 24 * 3600, httponly=True, samesite="lax")
+    return response
+
+
+@app.exception_handler(BadRequest)
+async def _bad_request_handler(request: Request, exc: BadRequest):
+    return _error(exc.status_code, exc.message)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _http_error_handler(request: Request, exc: StarletteHTTPException):
+    message = exc.detail if isinstance(exc.detail, str) else "Request failed"
+    if exc.status_code == 404 and message == "Not Found":
+        message = f"No such endpoint: {request.method} {request.url.path}. See /docs for the list."
+    if exc.status_code == 405:
+        message = f"{request.method} is not allowed on {request.url.path}. See /docs for the list."
+    return _error(exc.status_code, message)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error_handler(request: Request, exc: RequestValidationError):
+    problems = []
+    for err in exc.errors():
+        where = ".".join(str(p) for p in err.get("loc", []) if p not in ("body", "query", "path"))
+        problems.append(f"{where or 'request'}: {err.get('msg', 'invalid')}")
+    return _error(422, "The request is missing something or has a value of the wrong type: "
+                       + "; ".join(problems), detail=problems)
+
+# Suppression list
+suppression_list = PerSession(SuppressionList)
+
+# Per-session verification cache
+verification_cache = PerSession(VerificationCache)
+
+# Per-session identity graph
+identity_graph = PerSession(IdentityGraph)
+
+# Rollback managers, one per session, created on load
 rollback_managers: dict[str, RollbackManager] = {}
 
-# Global lineage tracker
-lineage_tracker = LineageTracker()
+# Per-session lineage tracker
+lineage_tracker = PerSession(LineageTracker)
 
-# Global scheduler
-scheduler = SchedulerManager()
+# Per-session scheduler
+scheduler = PerSession(SchedulerManager)
 
-# Global API key manager and rate limiter
-api_key_manager = APIKeyManager()
+# API key manager (per session) and rate limiter (shared)
+api_key_manager = PerSession(APIKeyManager)
 rate_limiter = RateLimiter(default_limit=100)
 
-# Global retention manager
-retention_manager = RetentionManager()
+# Per-session retention manager
+retention_manager = PerSession(RetentionManager)
 
-# Global lookup tables
-lookup_manager = LookupManager()
+# Per-session lookup tables
+lookup_manager = PerSession(LookupManager)
 
-# Global drift detector
-drift_detector = DriftDetector()
+# Per-session drift detector
+drift_detector = PerSession(DriftDetector)
 
-# Global routing engine
-routing_engine = RoutingEngine()
+# Per-session routing engine
+routing_engine = PerSession(RoutingEngine)
 
-# Global signal engine
-signal_engine = SignalEngine()
+# Per-session signal engine
+signal_engine = PerSession(SignalEngine)
 
-# Global sandbox manager
-sandbox_manager = SandboxManager()
+# Per-session sandbox manager
+sandbox_manager = PerSession(SandboxManager)
 
-# Global dedup stats tracker
-dedup_stats = DedupStats()
+# Per-session dedup stats tracker
+dedup_stats = PerSession(DedupStats)
 
-# Global territory manager
-territory_manager = TerritoryManager()
+# Per-session territory manager
+territory_manager = PerSession(TerritoryManager)
 
-# Global webhook manager
-webhook_manager = WebhookManager()
+# Per-session webhook manager
+webhook_manager = PerSession(WebhookManager)
 
-# Global DSAR manager
-dsar_manager = DSARManager()
+# Per-session DSAR manager
+dsar_manager = PerSession(DSARManager)
 
-# Global job change detector
-job_change_detector = JobChangeDetector()
+# Per-session job change detector
+job_change_detector = PerSession(JobChangeDetector)
 
-# Global RBAC manager
-rbac_manager = RBACManager()
+# Per-session RBAC manager
+rbac_manager = PerSession(RBACManager)
 
-# Global review queue
-review_queue = ReviewQueue()
+# Per-session review queue
+review_queue = PerSession(ReviewQueue)
 
-# Global scoring audit trail
-scoring_audit = ScoringAuditTrail()
+# Per-session scoring audit trail
+scoring_audit = PerSession(ScoringAuditTrail)
 
-# Global import cleanser
-import_cleanser = ImportCleanser()
+# Per-session import cleanser
+import_cleanser = PerSession(ImportCleanser)
 
-# Global consent manager
-consent_manager = ConsentManager()
+# Per-session consent manager
+consent_manager = PerSession(ConsentManager)
 
-# Global predictive scorer
-predictive_scorer = PredictiveScorer()
+# Per-session predictive scorer
+predictive_scorer = PerSession(PredictiveScorer)
 
-# Global tombstone manager
-tombstone_manager = TombstoneManager()
+# Per-session tombstone manager
+tombstone_manager = PerSession(TombstoneManager)
 
-# Global duplicate blocker
-duplicate_blocker = DuplicateBlocker()
+# Per-session duplicate blocker
+duplicate_blocker = PerSession(DuplicateBlocker)
 
-# Global association manager
-association_manager = AssociationManager()
+# Per-session association manager
+association_manager = PerSession(AssociationManager)
 
-# Global template manager
-template_manager = TemplateManager()
+# Per-session template manager
+template_manager = PerSession(TemplateManager)
 
-# Global buying stage classifier
-buying_stage_classifier = BuyingStageClassifier()
+# Per-session buying stage classifier
+buying_stage_classifier = PerSession(BuyingStageClassifier)
 
-# Global multi-object cleaner
-multi_object_cleaner = MultiObjectCleaner()
+# Per-session multi-object cleaner
+multi_object_cleaner = PerSession(MultiObjectCleaner)
 
-# Global field history tracker
-field_history_tracker = FieldHistoryTracker()
+# Per-session field history tracker
+field_history_tracker = PerSession(FieldHistoryTracker)
 
-# Global probabilistic matcher
-probabilistic_matcher = ProbabilisticMatcher()
+# Per-session probabilistic matcher
+probabilistic_matcher = PerSession(ProbabilisticMatcher)
 
-# Global prompt manager
-prompt_manager = PromptManager()
+# Per-session prompt manager
+prompt_manager = PerSession(PromptManager)
 
-# Global account scorer
-account_scorer = AccountScorer()
+# Per-session account scorer
+account_scorer = PerSession(AccountScorer)
 
-# Global lifecycle manager
-lifecycle_manager = LifecycleManager()
+# Per-session lifecycle manager
+lifecycle_manager = PerSession(LifecycleManager)
 
-# Global workflow engine
-workflow_engine = WorkflowEngine()
+# Per-session workflow engine
+workflow_engine = PerSession(WorkflowEngine)
 
-# Global jurisdiction manager
-jurisdiction_manager = JurisdictionManager()
+# Per-session jurisdiction manager
+jurisdiction_manager = PerSession(JurisdictionManager)
 
-# Global dynamic scoring engine
-dynamic_scoring_engine = DynamicScoringEngine()
+# Per-session dynamic scoring engine
+dynamic_scoring_engine = PerSession(DynamicScoringEngine)
 
-# Global LSH index
-lsh_index = LSHIndex()
+# Per-session LSH index
+lsh_index = PerSession(LSHIndex)
 
-# Global match config manager
-match_config_manager = MatchConfigManager()
+# Per-session match config manager
+match_config_manager = PerSession(MatchConfigManager)
 
-# Global speed-to-lead engine
-speed_to_lead = SpeedToLeadEngine()
+# Per-session speed-to-lead engine
+speed_to_lead = PerSession(SpeedToLeadEngine)
 
-# Global golden record builder
-golden_record_builder = GoldenRecordBuilder()
+# Per-session golden record builder
+golden_record_builder = PerSession(GoldenRecordBuilder)
 
-# Global duplicate alert engine
-duplicate_alert_engine = DuplicateAlertEngine()
+# Per-session duplicate alert engine
+duplicate_alert_engine = PerSession(DuplicateAlertEngine)
 
-# Global audience manager
-audience_manager = AudienceManager()
+# Per-session audience manager
+audience_manager = PerSession(AudienceManager)
 
-# Global negative scoring engine
-negative_scoring_engine = NegativeScoringEngine()
+# Per-session negative scoring engine
+negative_scoring_engine = PerSession(NegativeScoringEngine)
 
-# Global sync health monitor
-sync_health_monitor = SyncHealthMonitor()
+# Per-session sync health monitor
+sync_health_monitor = PerSession(SyncHealthMonitor)
 
-# Global enrichment credit tracker
-enrichment_credit_tracker = EnrichmentCreditTracker()
+# Per-session enrichment credit tracker
+enrichment_credit_tracker = PerSession(EnrichmentCreditTracker)
 
-# Global company hierarchy
-company_hierarchy = CompanyHierarchy()
+# Per-session company hierarchy
+company_hierarchy = PerSession(CompanyHierarchy)
 
-# Global field mapper
-field_mapper = FieldMapper()
+# Per-session field mapper
+field_mapper = PerSession(FieldMapper)
 
-# Global sync conflict resolver
-sync_conflict_resolver = SyncConflictResolver()
+# Per-session sync conflict resolver
+sync_conflict_resolver = PerSession(SyncConflictResolver)
 
-# Global visitor tracker
-visitor_tracker = VisitorTracker()
+# Per-session visitor tracker
+visitor_tracker = PerSession(VisitorTracker)
 
-# Global pipeline attributor
-pipeline_attributor = PipelineAttributor()
+# Per-session pipeline attributor
+pipeline_attributor = PerSession(PipelineAttributor)
 
-# Global AI research agent
-ai_research_agent = AIResearchAgent()
+# Per-session AI research agent
+ai_research_agent = PerSession(AIResearchAgent)
 
-# Global AI email writer
-ai_email_writer = AIEmailWriter()
+# Per-session AI email writer
+ai_email_writer = PerSession(AIEmailWriter)
 
-# Global DNC manager
-dnc_manager = DNCManager()
+# Per-session DNC manager
+dnc_manager = PerSession(DNCManager)
 
-# Global compliance audit trail
-compliance_audit = ComplianceAuditTrail()
+# Per-session compliance audit trail
+compliance_audit = PerSession(ComplianceAuditTrail)
 
-# Global weighted distributor
-weighted_distributor = WeightedDistributor()
+# Per-session weighted distributor
+weighted_distributor = PerSession(WeightedDistributor)
 
-# Global named account router
-named_account_router = NamedAccountRouter()
+# Per-session named account router
+named_account_router = PerSession(NamedAccountRouter)
 
-# Global signal scorer
-signal_scorer = SignalScorer()
+# Per-session signal scorer
+signal_scorer = PerSession(SignalScorer)
 
-# Global next best action engine
-next_best_action_engine = NextBestActionEngine()
+# Per-session next best action engine
+next_best_action_engine = PerSession(NextBestActionEngine)
 
-# Global AB test manager
-ab_test_manager = ABTestManager()
+# Per-session AB test manager
+ab_test_manager = PerSession(ABTestManager)
 
-# Global AI ICP definition
-ai_icp = AICPDefinition()
+# Per-session AI ICP definition
+ai_icp = PerSession(AICPDefinition)
 
-# Global data health center
-data_health_center = DataHealthCenter()
+# Per-session data health center
+data_health_center = PerSession(DataHealthCenter)
 
-# Global before/after preview
-before_after_preview = BeforeAfterPreview()
+# Per-session before/after preview
+before_after_preview = PerSession(BeforeAfterPreview)
 
-# Global enrichment history tracker
-enrichment_history_tracker = EnrichmentHistory()
+# Per-session enrichment history tracker
+enrichment_history_tracker = PerSession(EnrichmentHistory)
 
-# Global formatting rules engine
-formatting_rules_engine = FormattingRulesEngine()
+# Per-session formatting rules engine
+formatting_rules_engine = PerSession(FormattingRulesEngine)
 
-# Global ownership transfer manager
-ownership_transfer_manager = OwnershipManager()
+# Per-session ownership transfer manager
+ownership_transfer_manager = PerSession(OwnershipManager)
 
-# Global form intelligence engine
-form_intelligence_engine = FormIntelligence()
+# Per-session form intelligence engine
+form_intelligence_engine = PerSession(FormIntelligence)
 
-# Global bulk verifier
-bulk_verifier = BulkVerifier()
+# Per-session bulk verifier
+bulk_verifier = PerSession(BulkVerifier)
 
-# Global AI quality rule generator
-ai_quality_rules = AIQualityRuleGenerator()
+# Per-session AI quality rule generator
+ai_quality_rules = PerSession(AIQualityRuleGenerator)
 
-# Global right to deletion manager
-right_to_deletion_manager = RightToDeletionManager()
+# Per-session right to deletion manager
+right_to_deletion_manager = PerSession(RightToDeletionManager)
 
-# Global multi-model manager
-multi_model_manager = MultiModelManager()
+# Per-session multi-model manager
+multi_model_manager = PerSession(MultiModelManager)
 
-# Global tech change detector
-tech_change_detector = TechChangeDetector()
+# Per-session tech change detector
+tech_change_detector = PerSession(TechChangeDetector)
 
-# Global cross-device stitcher
-cross_device_stitcher = CrossDeviceStitcher()
+# Per-session cross-device stitcher
+cross_device_stitcher = PerSession(CrossDeviceStitcher)
 
-# Global hiring signal detector
-hiring_signal_detector = HiringSignalDetector()
+# Per-session hiring signal detector
+hiring_signal_detector = PerSession(HiringSignalDetector)
 
-# Global competitor intelligence
-competitor_intel = CompetitorIntelligence()
+# Per-session competitor intelligence
+competitor_intel = PerSession(CompetitorIntelligence)
 
-# Global CSV enrichment pipeline
-csv_enrichment_pipeline = CSVEnrichmentPipeline()
+# Per-session CSV enrichment pipeline
+csv_enrichment_pipeline = PerSession(CSVEnrichmentPipeline)
 
-# Global org chart manager
-org_chart_manager = OrgChartManager()
+# Per-session org chart manager
+org_chart_manager = PerSession(OrgChartManager)
 
-# Global compliance doc generator
-compliance_doc_generator = ComplianceDocGenerator()
+# Per-session compliance doc generator
+compliance_doc_generator = PerSession(ComplianceDocGenerator)
 
 WEB_DIR = Path(__file__).parent
 
@@ -419,17 +754,22 @@ async def health_check():
 
 
 @app.get("/api/sessions")
-async def list_sessions():
-    """List all active sessions."""
+async def list_sessions(request: Request):
+    """List the caller's own sessions: the ones started from this browser or API client."""
+    client_id = getattr(request.state, "client_id", None)
+    named = request.headers.get("x-session-id")
     session_list = []
     for sid, s in sessions.items():
+        if s.get("owner") != client_id and sid != named:
+            continue  # another visitor's list: never shown
         session_list.append({
             "session_id": sid,
             "records": len(s["df_current"]),
             "columns": len(s["df_current"].columns),
             "stages_completed": s["stages_completed"],
         })
-    return JSONResponse({"status": "ok", "sessions": session_list})
+    return JSONResponse({"status": "ok", "sessions": session_list,
+                         "note": "Only sessions started by this client are listed."})
 
 
 # --- Static routes that must be declared before {session_id} routes ---
@@ -929,7 +1269,7 @@ async def compliance_docs_stats_early():
 @app.post("/api/csv-enrichment/enrich")
 async def enrich_csv_early(request: Request):
     """Enrich CSV data through the pipeline (declared early)."""
-    body = await request.json()
+    body = await _body(request)
     csv_content = body.get("csv", "")
     steps = body.get("steps")
     output_csv, stats = csv_enrichment_pipeline.enrich_csv(csv_content, steps)
@@ -939,7 +1279,7 @@ async def enrich_csv_early(request: Request):
 @app.post("/api/industry/classify")
 async def classify_single_industry_early(request: Request):
     """Classify a single industry string (declared early)."""
-    body = await request.json()
+    body = await _body(request)
     result = classify_industry(body.get("industry", ""))
     return JSONResponse(_safe_json(result))
 
@@ -947,7 +1287,7 @@ async def classify_single_industry_early(request: Request):
 @app.post("/api/bounce-predict")
 async def bounce_predict_single_early(request: Request):
     """Predict bounce probability for a single email (non-session, declared early)."""
-    body = await request.json()
+    body = await _body(request)
     email = body.get("email", "")
     if not email:
         return JSONResponse({"error": "email is required"}, status_code=400)
@@ -971,7 +1311,7 @@ async def bounce_predict_single_early(request: Request):
 async def catch_all_detect_single_early(request: Request):
     """Detect catch-all status for a single domain (non-session, declared early)."""
     from engine.catch_all_detection import MAJOR_PROVIDERS, _analyze_domain_pattern
-    body = await request.json()
+    body = await _body(request)
     domain = body.get("domain", "")
     email = body.get("email", "")
     if not domain and not email:
@@ -985,28 +1325,44 @@ async def catch_all_detect_single_early(request: Request):
             "domain": domain,
             "prediction": "not_catch_all",
             "confidence": 0.95,
-            "reason": "Major email provider — never catch-all",
+            "reason": "Major email provider: never catch-all",
             "is_catch_all": False,
         }
     else:
-        # Synthesize sample local parts to simulate analysis
-        sample_locals = ["test", "info", "hello", "random123abc", "support"]
-        analysis = _analyze_domain_pattern(sample_locals, domain)
-        result = {
-            "domain": domain,
-            "prediction": analysis.get("prediction", "unknown"),
-            "confidence": analysis.get("confidence", 0.0),
-            "reason": analysis.get("reason", "Heuristic analysis based on domain characteristics"),
-            "is_catch_all": analysis.get("prediction") == "likely_catch_all",
-            "note": "For accurate detection, provide session data with multiple emails from this domain",
-        }
+        # The guess is made from the mailbox names seen at the domain, so it needs real addresses
+        given = body.get("emails") or ([email] if email else [])
+        if isinstance(given, str):
+            given = [given]
+        local_parts = [str(e).split("@")[0].strip().lower() for e in given
+                       if isinstance(e, str) and "@" in e and e.split("@")[1].strip().lower() == domain]
+        if len(local_parts) < 3:
+            result = {
+                "domain": domain,
+                "prediction": "unknown",
+                "confidence": 0.0,
+                "is_catch_all": None,
+                "addresses_used": len(local_parts),
+                "reason": "Not enough addresses to judge. Send at least 3 addresses at this domain in "
+                          "'emails', or run the catch-all step on a loaded list.",
+            }
+        else:
+            analysis = _analyze_domain_pattern(local_parts, domain)
+            result = {
+                "domain": domain,
+                "prediction": analysis.get("prediction", "unknown"),
+                "confidence": analysis.get("confidence", 0.0),
+                "reason": analysis.get("reason", "Judged from the mailbox names seen at this domain"),
+                "is_catch_all": analysis.get("prediction") == "likely_catch_all",
+                "addresses_used": len(local_parts),
+                "note": "A guess from the shape of the mailbox names. The mail server itself is not asked.",
+            }
     return JSONResponse(_safe_json(result))
 
 
 @app.post("/api/ai-icp/define")
 async def define_icp_early(request: Request):
     """Define ICP from natural language (declared early)."""
-    body = await request.json()
+    body = await _body(request)
     result = ai_icp.define_from_description(body["description"])
     return JSONResponse(_safe_json(result))
 
@@ -1014,7 +1370,7 @@ async def define_icp_early(request: Request):
 @app.post("/api/ai-icp/score")
 async def score_icp_early(request: Request):
     """Score against ICP (declared early)."""
-    body = await request.json()
+    body = await _body(request)
     result = ai_icp.score_against_icp(
         record=body["record"],
         icp_id=body.get("icp_id"),
@@ -1023,579 +1379,407 @@ async def score_icp_early(request: Request):
     return JSONResponse(result)
 
 
-@app.post("/api/load-sample")
-async def load_sample():
-    """Load the built-in sample dataset (200 records)."""
-    session_id = str(uuid.uuid4())[:8]
-    sample_path = Path(__file__).parent.parent.parent.parent / "data" / "sample_leads.csv"
-
-    if not sample_path.exists():
-        return JSONResponse({"error": "Sample file not found"}, status_code=404)
-
-    df = load_file(sample_path)
-    profile = profile_dataset(df)
-
-    sessions[session_id] = {
-        "df_original": df.copy(),
-        "df_current": df.copy(),
-        "profile": profile,
-        "audit": AuditLog(),
-        "stages_completed": [],
-        "stats": {},
-    }
-
-    # Initialize rollback manager
-    rm = RollbackManager()
-    rm.save(df, "initial_load", {"source": "sample_leads.csv"})
-    rollback_managers[session_id] = rm
-
+@app.get("/api/status")
+async def system_status():
+    """What is switched on: optional steps, limits and how data is handled. No keys are needed."""
+    llm = await run_in_threadpool(llm_status)
     return JSONResponse({
-        "session_id": session_id,
-        "filename": "sample_leads.csv (200 records)",
-        "records": len(df),
-        "fields": len(df.columns),
-        "columns": list(df.columns),
-        "profile": profile,
-        "preview": json.loads(df.head(15).to_json(orient="records")),
-    })
-
-
-@app.post("/api/upload")
-async def upload_file(file: UploadFile = File(...)):
-    """Upload a data file and return initial profile."""
-    session_id = str(uuid.uuid4())[:8]
-
-    # Save uploaded file to temp
-    suffix = Path(file.filename).suffix
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
-    content = await file.read()
-    tmp.write(content)
-    tmp.close()
-
-    # Load and profile
-    df = load_file(tmp.name)
-    profile = profile_dataset(df)
-
-    # Store in session
-    sessions[session_id] = {
-        "df_original": df.copy(),
-        "df_current": df.copy(),
-        "profile": profile,
-        "audit": AuditLog(),
-        "stages_completed": [],
-        "stats": {},
-    }
-
-    return JSONResponse({
-        "session_id": session_id,
-        "filename": file.filename,
-        "records": len(df),
-        "fields": len(df.columns),
-        "columns": list(df.columns),
-        "profile": profile,
-        "preview": json.loads(df.head(10).to_json(orient="records")),
-    })
-
-
-@app.post("/api/{session_id}/run-all")
-async def run_all_steps(session_id: str, request: Request):
-    """Run all pipeline steps in sequence with a single click.
-
-    Executes: normalize → validate → deduplicate → enrich → score → classify-industry
-              → buyer-persona → standardize-titles → phone-intel → bounce-prediction → health-center/scan
-    Returns progress and results for each step.
-    """
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    config = _get_config()
-    results = {}
-    errors = []
-
-    # Step 1: Normalize
-    try:
-        df = session["df_current"].copy()
-        if session_id in rollback_managers:
-            rollback_managers[session_id].save(df, "before_normalize")
-        df = normalize_dataframe(df, config)
-        session["df_current"] = df
-        session["stages_completed"].append("normalize")
-        if session_id in rollback_managers:
-            rollback_managers[session_id].save(df, "after_normalize")
-        new_cols = [c for c in df.columns if c not in session["df_original"].columns]
-        results["normalize"] = {"status": "ok", "new_columns": new_cols}
-    except Exception as e:
-        errors.append({"step": "normalize", "error": str(e)})
-
-    # Step 2: Validate
-    try:
-        df = session["df_current"].copy()
-        audit = session["audit"]
-        df = validate_dataframe(df, audit, skip_smtp=True)
-        session["df_current"] = df
-        session["stages_completed"].append("validate")
-        val_summary = {}
-        if "email_category" in df.columns:
-            raw = df["email_category"].value_counts().to_dict()
-            for k, v in raw.items():
-                val_summary["unverified_no_smtp" if k == "unknown" else k] = v
-        results["validate"] = {"status": "ok", "validation_summary": val_summary}
-    except Exception as e:
-        errors.append({"step": "validate", "error": str(e)})
-
-    # Step 3: Deduplicate
-    try:
-        df = session["df_current"].copy()
-        df, stats = deduplicate(df, config)
-        session["df_current"] = df
-        session["stages_completed"].append("deduplicate")
-        session["stats"]["dedup"] = stats
-        results["deduplicate"] = {"status": "ok", "duplicates_found": stats.get("records_merged", 0), "records_remaining": len(df)}
-    except Exception as e:
-        errors.append({"step": "deduplicate", "error": str(e)})
-
-    # Step 4: Enrich
-    try:
-        df = session["df_current"].copy()
-        audit = session["audit"]
-        cols_before = set(df.columns)
-        df = enrich_dataframe(df, audit, max_records=20)
-        session["df_current"] = df
-        session["stages_completed"].append("enrich")
-        new_cols = list(set(df.columns) - cols_before)
-        enriched_count = sum(1 for e in audit.entries if e["change_type"] == "enrich")
-        results["enrich"] = {"status": "ok", "fields_added": len(new_cols), "records_enriched": enriched_count}
-    except Exception as e:
-        errors.append({"step": "enrich", "error": str(e)})
-
-    # Step 5: Score
-    try:
-        df = session["df_current"].copy()
-        df = score_dataset(df, config)
-        session["df_current"] = df
-        session["stages_completed"].append("score")
-        tier_dist = df["tier"].value_counts().to_dict() if "tier" in df.columns else {}
-        dimensions = {}
-        for dim in ["completeness", "consistency", "connectedness", "currentness", "composite"]:
-            if dim in df.columns:
-                dimensions[dim] = round(float(df[dim].mean()), 4)
-        results["score"] = {"status": "ok", "score_type": "data_quality", "tier_distribution": tier_dist, "dimensions": dimensions}
-    except Exception as e:
-        errors.append({"step": "score", "error": str(e)})
-
-    # Step 6: Industry Classification
-    try:
-        df = session["df_current"]
-        df_result, stats = classify_industries_in_df(df)
-        session["df_current"] = df_result
-        session["stages_completed"].append("classify-industry")
-        results["classify_industry"] = {"status": "ok", "classified": stats.get("classified_count", 0)}
-    except Exception as e:
-        errors.append({"step": "classify_industry", "error": str(e)})
-
-    # Step 7: Buyer Persona
-    try:
-        df = session["df_current"]
-        df_result, stats = classify_personas_in_df(df)
-        session["df_current"] = df_result
-        session["stages_completed"].append("buyer-persona")
-        results["buyer_persona"] = {"status": "ok", "personas_classified": stats.get("total_classified", 0)}
-    except Exception as e:
-        errors.append({"step": "buyer_persona", "error": str(e)})
-
-    # Step 8: Title Standardization
-    try:
-        df = session["df_current"]
-        df_result, report = standardize_titles_in_df(df)
-        session["df_current"] = df_result
-        session["stages_completed"].append("standardize-titles")
-        results["standardize_titles"] = {"status": "ok", "titles_standardized": report.get("titles_standardized", 0)}
-    except Exception as e:
-        errors.append({"step": "standardize_titles", "error": str(e)})
-
-    # Step 9: Phone Intelligence
-    try:
-        df = session["df_current"]
-        df_result, stats = analyze_phones_in_df(df)
-        session["df_current"] = df_result
-        session["stages_completed"].append("phone-intel")
-        results["phone_intel"] = {"status": "ok", "valid_phones": stats.get("valid_count", 0)}
-    except Exception as e:
-        errors.append({"step": "phone_intel", "error": str(e)})
-
-    # Step 10: Bounce Prediction
-    try:
-        df = session["df_current"]
-        df_result, report = predict_bounce(df)
-        session["df_current"] = df_result
-        session["stages_completed"].append("bounce-prediction")
-        results["bounce_prediction"] = {"status": "ok", "high_risk": report.get("high_risk_count", 0)}
-    except Exception as e:
-        errors.append({"step": "bounce_prediction", "error": str(e)})
-
-    # Step 11: Health Center Scan
-    try:
-        df = session["df_current"]
-        report = data_health_center.full_scan(df)
-        session["stages_completed"].append("health-scan")
-        results["health_scan"] = {
-            "status": "ok",
-            "health_grade": report.get("health_grade"),
-            "overall_score": report.get("overall_health_score"),
-            "total_issues": report.get("total_issues", 0),
-        }
-    except Exception as e:
-        errors.append({"step": "health_scan", "error": str(e)})
-
-    # Final summary
-    total_steps = 11
-    completed = total_steps - len(errors)
-
-    return JSONResponse(_safe_json({
         "status": "ok",
-        "pipeline_complete": len(errors) == 0,
-        "steps_completed": completed,
-        "steps_total": total_steps,
-        "results": results,
-        "errors": errors,
-        "final_records": len(session["df_current"]),
-        "final_columns": len(session["df_current"].columns),
-    }))
+        "service": "ai-data-governance-engine",
+        "no_keys_needed": True,
+        "optional_steps": {
+            "local_llm": {
+                "on": bool(llm.get("available")),
+                "detail": (f"On: Ollama model {llm.get('model')} at {llm.get('host')}." if llm.get("available")
+                           else f"Off: {llm.get('reason')}. Rules are used instead, and unclear duplicate "
+                                "pairs wait in the review queue."),
+            },
+            "dns_and_website_lookups": {
+                "on": bool(HAS_DNS),
+                "detail": "Validate looks up mail servers. Enrich looks up each company domain, reads its home "
+                          "page and asks Wikidata. Example domains (.example, .test) are never looked up.",
+            },
+            "smtp_mailbox_probe": {
+                "on": False,
+                "detail": "Off in the web app. In the CLI: forge validate <file> --smtp",
+            },
+        },
+        "limits": {
+            "max_upload_mb": MAX_UPLOAD_MB,
+            "max_rows": MAX_ROWS,
+            "max_sessions": MAX_SESSIONS,
+            "session_idle_minutes": SESSION_IDLE_MINUTES,
+        },
+        "data_handling": "Lists are held in server memory for the session only. Nothing is written to disk or "
+                         "to a database. Validate and Enrich send company domains to DNS, to the company's own "
+                         "website and to Wikidata. Nothing else leaves the server.",
+    })
 
 
-@app.post("/api/{session_id}/normalize")
-async def run_normalize(session_id: str):
-    """Run normalization stage."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
+def _take_summary(df: pd.DataFrame, key: str) -> dict:
+    """Read a stage summary a pipeline function left on the frame, and remove it from the frame."""
+    info = dict(df.attrs.get(key) or {})
+    df.attrs.pop(key, None)
+    return info
 
-    session = sessions[session_id]
-    df = session["df_current"].copy()
+
+def _identity_columns(df: pd.DataFrame) -> list[str]:
+    """A few columns that say who a row is, shown first in previews."""
+    found = list(engine_columns.person_name_columns(df)[:2])
+    email_col = engine_columns.primary_email_column(df, prefer_normalized=False)
+    if email_col:
+        found.append(email_col)
+    return found
+
+
+def _normalize_changes(before: pd.DataFrame, after: pd.DataFrame) -> tuple[dict, list[dict]]:
+    """Count what normalisation changed, with a few before and after examples."""
+    counts: dict[str, int] = {}
+    examples: list[dict] = []
+    seen: set[tuple] = set()
+
+    def record(field: str, old: pd.Series, new: pd.Series, label: str) -> None:
+        old_text, new_text = old.map(engine_columns.text), new.map(engine_columns.text)
+        changed = (new_text != "") & (old_text != new_text)
+        if not changed.any():
+            return
+        counts[label] = int(changed.sum())
+        shown = 0
+        for was, now in zip(old_text[changed], new_text[changed]):
+            if (field, was, now) in seen:
+                continue
+            seen.add((field, was, now))
+            examples.append({"field": field, "before": was, "after": now})
+            shown += 1
+            if shown >= 3:
+                break
+
+    same_rows = len(before) == len(after) and before.index.equals(after.index)
+    for col in after.columns:
+        if col in before.columns:
+            if same_rows and engine_columns.is_text_column(after[col]) and not engine_columns.is_derived(col):
+                record(col, before[col], after[col], col)
+            continue
+        for suffix in ("_normalized", "_canonical", "_clean", "_standardized"):
+            source = col[: -len(suffix)]
+            if col.endswith(suffix) and source in after.columns:
+                record(source, after[source], after[col], col)
+    # Job titles and company names first: they are what people most want to see cleaned
+    order = {"title": 0, "job_title": 0, "company": 1, "company_name": 1}
+    examples.sort(key=lambda item: order.get(str(item["field"]).lower(), 2))
+    return counts, examples[:24]
+
+
+def _stage_normalize(session_id: str, session: dict) -> dict:
     config = _get_config()
-
-    # Save snapshot before operation
-    if session_id in rollback_managers:
-        rollback_managers[session_id].save(df, "before_normalize")
-
-    df = normalize_dataframe(df, config)
+    before = session["df_current"]
+    _snapshot(session_id, before, "before_normalize")
+    df = normalize_dataframe(before.copy(), config)
     session["df_current"] = df
-    session["stages_completed"].append("normalize")
+    _mark(session, "normalize")
+    _snapshot(session_id, df, "after_normalize")
 
-    # Save snapshot after
-    if session_id in rollback_managers:
-        rollback_managers[session_id].save(df, "after_normalize")
-
-    # Compute changes
     new_cols = [c for c in df.columns if c not in session["df_original"].columns]
-
-    return JSONResponse({
+    changes, examples = _normalize_changes(before, df)
+    notes = []
+    if not changes:
+        notes.append("Nothing needed changing: this list is already in the standard format.")
+    return {
         "status": "ok",
         "new_columns": new_cols,
         "records": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
+        "values_changed": changes,
+        "total_values_changed": int(sum(changes.values())),
+        "examples": examples,
+        "focus_columns": _identity_columns(df) + [c for c in new_cols if c in df.columns],
+        "notes": notes,
+        "preview": _preview(df),
+    }
 
 
-@app.post("/api/{session_id}/deduplicate")
-async def run_deduplicate(session_id: str):
-    """Run deduplication stage."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    df = session["df_current"].copy()
+def _stage_phone(session_id: str, session: dict) -> dict:
     config = _get_config()
-
-    df, stats = deduplicate(df, config)
+    region = config.get("normalization", {}).get("phone", {}).get("default_region", "US")
+    df = normalize_phones_in_dataframe(session["df_current"].copy(), session["audit"], default_region=region)
+    info = _take_summary(df, "phone")
     session["df_current"] = df
-    session["stages_completed"].append("deduplicate")
-    session["stats"]["dedup"] = stats
+    _mark(session, "phone")
+    session["stats"]["phone"] = info
 
-    return JSONResponse({
+    phone_cols = [c for c in df.columns if str(c).endswith("_e164")]
+    normalized_count = sum(int(df[c].map(engine_columns.is_filled).sum()) for c in phone_cols)
+    notes = []
+    if not info.get("phone_columns"):
+        notes.append("No phone column was found in this list, so there was nothing to check.")
+    elif info.get("library") != "libphonenumber":
+        notes.append("The phonenumbers library is not installed: numbers were tidied but not validated.")
+    else:
+        notes.append(f"Numbers without a country code are read using each record's country, "
+                     f"or {region} when the country is blank.")
+    focus = _identity_columns(df)
+    for col in info.get("phone_columns", []):
+        focus += [col, f"{col}_e164", f"{col}_type", f"{col}_valid"]
+    return {
         "status": "ok",
-        "duplicates_found": stats.get("records_merged", 0),
-        "records_remaining": len(df),
-        "stats": stats,
-        "records_after": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
-
-
-@app.post("/api/{session_id}/validate")
-async def run_validate(session_id: str):
-    """Run email validation stage."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    df = session["df_current"].copy()
-    audit = session["audit"]
-
-    df = validate_dataframe(df, audit, skip_smtp=True)
-    session["df_current"] = df
-    session["stages_completed"].append("validate")
-
-    # Validation summary — relabel "unknown" to clearer description
-    val_summary = {}
-    if "email_category" in df.columns:
-        raw_summary = df["email_category"].value_counts().to_dict()
-        for k, v in raw_summary.items():
-            label = "unverified_no_smtp" if k == "unknown" else k
-            val_summary[label] = v
-
-    return JSONResponse({
-        "status": "ok",
-        "validation_summary": val_summary,
-        "validation_note": "unverified_no_smtp means the email could not be verified without an SMTP connection",
+        "phone_columns_processed": len(info.get("phone_columns", [])),
+        "numbers_found": int(info.get("numbers_found", 0)),
+        "valid_phones": int(info.get("valid", 0)),
+        "invalid_phones": int(info.get("invalid", 0)),
+        "phones_normalized": normalized_count,
         "records": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
+        "focus_columns": [c for c in focus if c in df.columns],
+        "notes": notes,
+        "preview": _preview(df),
+    }
 
 
-@app.post("/api/{session_id}/enrich")
-async def run_enrich(session_id: str):
-    """Run enrichment stage."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
+def _stage_deduplicate(session_id: str, session: dict) -> dict:
+    config = _get_config()
+    notes = []
+    adjudicator = None
+    llm = llm_status()
+    if llm.get("available"):
+        adjudicator = adjudicate_match
+        notes.append(f"Local LLM is on ({llm.get('model')}): it was asked about the unclear pairs.")
+    else:
+        notes.append("Local LLM step is off, so unclear pairs were not merged. They wait in the review queue below.")
 
-    session = sessions[session_id]
-    df = session["df_current"].copy()
-    audit = session["audit"]
-
-    cols_before = set(df.columns)
-    df = enrich_dataframe(df, audit, max_records=20)
+    before = session["df_current"]
+    _snapshot(session_id, before, "before_deduplicate")
+    df, stats = deduplicate(before.copy(), config, audit=session["audit"], adjudicator=adjudicator)
     session["df_current"] = df
-    session["stages_completed"].append("enrich")
+    _mark(session, "deduplicate")
+    session["stats"]["dedup"] = stats
+    _snapshot(session_id, df, "after_deduplicate")
 
-    enriched_count = sum(1 for e in audit.entries if e["change_type"] == "enrich")
-    new_cols = list(set(df.columns) - cols_before)
+    review_queue.load_pairs(stats.get("review_queue", []))
+    if "merged_records" in df.columns:
+        merged_rows = df[pd.to_numeric(df["merged_records"], errors="coerce").fillna(1) > 1]
+    else:
+        merged_rows = df.iloc[0:0]
+    return {
+        "status": "ok",
+        "duplicates_found": int(stats.get("records_merged", 0)),
+        "records": len(df),
+        "records_remaining": len(df),
+        "records_after": len(df),
+        "stats": stats,
+        "review_queue": review_queue.get_pending(50),
+        "review_queue_stats": review_queue.get_stats(),
+        "merged_examples": _preview(merged_rows, 10),
+        "focus_columns": [c for c in _identity_columns(df) + ["merged_records", "alt_emails"] if c in df.columns],
+        "notes": notes,
+        "preview": _preview(df),
+    }
 
-    return JSONResponse({
+
+def _stage_validate(session_id: str, session: dict) -> dict:
+    df = validate_dataframe(session["df_current"].copy(), session["audit"], skip_smtp=True)
+    info = _take_summary(df, "validation")
+    session["df_current"] = df
+    _mark(session, "validate")
+    session["stats"]["email_validation"] = info
+
+    summary = df["email_category"].value_counts().to_dict() if "email_category" in df.columns else {}
+    mail_server_found = 0
+    if "has_mx" in df.columns:
+        mail_server_found = int((df["has_mx"].map(lambda v: str(v).strip().lower()) == "true").sum())
+    notes = []
+    if "email_category" not in df.columns:
+        notes.append("No email column was found in this list, so there was nothing to check.")
+    else:
+        if info.get("note"):
+            notes.append(info["note"])
+        notes.append("Mailboxes are not probed over SMTP in the web app. 'unknown' means the address is "
+                     "well formed but the mailbox itself was not confirmed; the note column says why.")
+    focus = _identity_columns(df) + ["email_category", "email_check_note", "deliverability_score",
+                                     "is_role_based", "is_disposable", "has_mx"]
+    return {
+        "status": "ok",
+        "validation_summary": summary,
+        "validation_note": "unknown = well formed, mailbox not confirmed. invalid = bad syntax or a domain "
+                           "that accepts no mail. See email_check_note on each record.",
+        "dns": info.get("dns"),
+        "domains_checked": int(info.get("domains_checked", 0) or 0),
+        "mail_server_found": mail_server_found,
+        "records": len(df),
+        "focus_columns": [c for c in focus if c in df.columns],
+        "notes": notes,
+        "preview": _preview(df),
+    }
+
+
+def _stage_enrich(session_id: str, session: dict) -> dict:
+    config = _get_config().get("enrichment", {})
+    before_cols = set(session["df_current"].columns)
+    budget = min(ENRICH_BUDGET_SECONDS, float(config.get("budget_seconds", ENRICH_BUDGET_SECONDS)))
+    df = enrich_dataframe(session["df_current"].copy(), session["audit"], budget_seconds=budget,
+                          use_wikidata=bool(config.get("wikidata", True)))
+    info = _take_summary(df, "enrichment")
+    session["df_current"] = df
+    _mark(session, "enrich")
+    session["stats"]["enrichment"] = info
+
+    new_cols = sorted(set(df.columns) - before_cols)
+    live_records = 0
+    if "domain_live" in df.columns:
+        live_records = int((df["domain_live"].map(lambda v: str(v).strip().lower()) == "true").sum())
+    focus = _identity_columns(df) + ["domain_live", "website_title", "tech_stack", "founded_year",
+                                     "employee_count", "enrichment_note"]
+    return {
         "status": "ok",
         "fields_added": len(new_cols),
-        "new_columns": sorted(new_cols),
-        "records_enriched": enriched_count,
+        "new_columns": new_cols,
+        "records_enriched": live_records,
+        "domains_checked": int(info.get("domains_checked", 0) or 0),
+        "domains_live": int(info.get("live", 0) or 0),
+        "domains_not_reached": int(info.get("not_reached", 0) or 0),
+        "summary": info,
         "total_records": len(df),
         "records": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
+        "focus_columns": [c for c in focus if c in df.columns],
+        "notes": [info["note"]] if info.get("note") else [],
+        "preview": _preview(df),
+    }
 
 
-@app.post("/api/{session_id}/classify")
-async def run_classify(session_id: str):
-    """Run title classification stage."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    df = session["df_current"].copy()
-
-    df = classify_titles_batch(df)
+def _stage_classify(session_id: str, session: dict) -> dict:
+    df = classify_titles_batch(session["df_current"].copy())
+    info = _take_summary(df, "classify")
     session["df_current"] = df
-    session["stages_completed"].append("classify")
+    _mark(session, "classify")
+    session["stats"]["classify"] = info
 
-    classified = int(df["seniority"].notna().sum()) if "seniority" in df.columns else 0
-
-    return JSONResponse({
+    classified = int(df["seniority"].map(engine_columns.is_filled).sum()) if "seniority" in df.columns else 0
+    notes = []
+    if not info.get("title_column"):
+        notes.append("No job title column was found in this list, so there was nothing to classify.")
+    elif info.get("note"):
+        notes.append(info["note"])
+    title_col = info.get("title_column")
+    focus = _identity_columns(df) + [title_col, f"{title_col}_standardized", "seniority", "job_function"]
+    return {
         "status": "ok",
         "titles_classified": classified,
+        "seniority_distribution": df["seniority"].value_counts().to_dict() if "seniority" in df.columns else {},
+        "function_distribution": df["job_function"].value_counts().to_dict() if "job_function" in df.columns else {},
+        "llm": info.get("llm", "off"),
         "records": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
+        "focus_columns": [c for c in focus if c and c in df.columns],
+        "notes": notes,
+        "preview": _preview(df),
+    }
 
 
-@app.post("/api/{session_id}/score")
-async def run_score(session_id: str):
-    """Run AI-readiness / data quality scoring stage."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    df = session["df_current"].copy()
-    config = _get_config()
-
-    df = score_dataset(df, config)
+def _stage_score(session_id: str, session: dict) -> dict:
+    df = score_dataset(session["df_current"].copy(), _get_config())
     session["df_current"] = df
-    session["stages_completed"].append("score")
+    _mark(session, "score")
 
-    # Score summary
     tier_dist = df["tier"].value_counts().to_dict() if "tier" in df.columns else {}
     dimensions = {}
     for dim in ["completeness", "consistency", "connectedness", "currentness", "composite"]:
-        if dim in df.columns:
+        if dim in df.columns and len(df):
             dimensions[dim] = round(float(df[dim].mean()), 4)
-
-    return JSONResponse({
+    reasons: dict[str, int] = {}
+    if "score_reasons" in df.columns:
+        for cell in df["score_reasons"].map(engine_columns.text):
+            for reason in [r.strip() for r in cell.split(";") if r.strip()]:
+                key = re.sub(r"\d+ days", "N days", reason)
+                reasons[key] = reasons.get(key, 0) + 1
+    top_reasons = [{"reason": k, "records": v} for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])[:6]]
+    notes = []
+    stages = session["stages_completed"]
+    if "validate" not in stages and "enrich" not in stages:
+        notes.append("Validate and Enrich have not been run, so the 'connected' part uses a neutral value "
+                     "for verification. Run them first for a sharper score.")
+    focus = _identity_columns(df) + ["tier", "composite", "completeness", "consistency", "connectedness",
+                                     "currentness", "score_reasons"]
+    return {
         "status": "ok",
         "score_type": "data_quality",
         "score_description": "Measures record completeness, consistency, connectedness, and currentness for AI/ML readiness",
         "tier_distribution": tier_dist,
         "dimensions": dimensions,
+        "top_reasons": top_reasons,
         "records": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
+        "focus_columns": [c for c in focus if c in df.columns],
+        "notes": notes,
+        "preview": _preview(df),
+    }
 
 
-@app.post("/api/{session_id}/monitor")
-async def run_monitor(session_id: str):
-    """Run freshness monitoring stage."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    df = session["df_current"].copy()
-
-    df = detect_stale_records(df)
+def _stage_monitor(session_id: str, session: dict) -> dict:
+    threshold = int(_get_config().get("scoring", {}).get("rubric", {}).get("currentness", {})
+                    .get("stale_threshold_days", 90))
+    df = detect_stale_records(session["df_current"].copy(), threshold_days=threshold)
+    info = _take_summary(df, "monitor")
     decay_report = generate_decay_report(df)
     session["df_current"] = df
-    session["stages_completed"].append("monitor")
+    _mark(session, "monitor")
+    session["stats"]["decay"] = decay_report
 
-    return JSONResponse({
+    notes = []
+    if not info.get("date_column"):
+        notes.append("No last-modified or created date column was found, so every record counts as stale. "
+                     "Add a date column to measure freshness.")
+    else:
+        notes.append(f"Age is measured from the '{info['date_column']}' column. "
+                     f"Records older than {threshold} days count as stale.")
+    focus = _identity_columns(df) + [info.get("date_column"), "days_since_update", "is_stale", "decay_risk"]
+    return {
         "status": "ok",
         "decay_report": decay_report,
+        "date_column": info.get("date_column"),
+        "threshold_days": threshold,
         "records": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
+        "focus_columns": [c for c in focus if c and c in df.columns],
+        "notes": notes,
+        "preview": _preview(df),
+    }
 
 
-@app.post("/api/{session_id}/compliance")
-async def run_compliance(session_id: str):
-    """Run compliance scan — PII detection, GDPR/CCPA flagging."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    df = session["df_current"].copy()
-
-    df, report = apply_compliance(df)
+def _stage_compliance(session_id: str, session: dict) -> dict:
+    df, report = apply_compliance(session["df_current"].copy())
     session["df_current"] = df
-    session["stages_completed"].append("compliance")
+    _mark(session, "compliance")
     session["stats"]["compliance"] = report
-
-    return JSONResponse({
+    focus = _identity_columns(df) + [c for c in ("country", "gdpr_flag", "ccpa_flag") if c in df.columns]
+    return {
         "status": "ok",
         "report": report,
         "records": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
+        "focus_columns": [c for c in focus if c in df.columns],
+        "notes": [report["note"]] if isinstance(report, dict) and report.get("note") else [],
+        "preview": _preview(df),
+    }
 
 
-@app.post("/api/{session_id}/icp")
-async def run_icp(session_id: str):
-    """Run ICP fit scoring."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    df = session["df_current"].copy()
+def _stage_icp(session_id: str, session: dict) -> dict:
     config = _get_config()
-
-    icp_config = config.get("icp")
-    df = score_icp_dataframe(df, icp_config)
+    df = score_icp_dataframe(session["df_current"].copy(), config.get("icp"))
     session["df_current"] = df
-    session["stages_completed"].append("icp")
+    _mark(session, "icp")
 
     tier_dist = df["icp_tier"].value_counts().to_dict() if "icp_tier" in df.columns else {}
-    avg_score = round(float(df["icp_score"].mean()), 4) if "icp_score" in df.columns else 0
-
-    return JSONResponse({
+    avg_score = round(float(df["icp_score"].mean()), 4) if "icp_score" in df.columns and len(df) else 0
+    notes = ["The ideal profile comes from config/default.yaml (company size, seniority, department). "
+             "Change it there to match your own market."]
+    if not any(str(c).lower() in ("employees", "employee_count", "company_size", "num_employees") for c in df.columns):
+        notes.append("This list has no employee count column, so company size could not be judged.")
+    focus = _identity_columns(df) + ["icp_tier", "icp_score"]
+    return {
         "status": "ok",
         "tier_distribution": tier_dist,
         "average_icp_score": avg_score,
         "records": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
+        "focus_columns": [c for c in focus if c in df.columns],
+        "notes": notes,
+        "preview": _preview(df),
+    }
 
 
-@app.post("/api/{session_id}/health")
-async def run_health(session_id: str):
-    """Compute data health score."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    df = session["df_current"]
-
-    validation_results = session["stats"].get("validation")
-    compliance_report = session["stats"].get("compliance")
-    health = compute_health_score(df, validation_results, compliance_report)
-    session["stats"]["health"] = health
-
-    return JSONResponse({
-        "status": "ok",
-        "health": health,
-    })
-
-
-@app.post("/api/{session_id}/rules")
-async def run_rules(session_id: str):
-    """Run data validation rules engine."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    df = session["df_current"]
-
-    results = run_validation_rules(df)
-    session["stats"]["validation"] = results
-    session["stages_completed"].append("rules")
-
-    return JSONResponse({
-        "status": "ok",
-        "validation": {
-            "total_rules_checked": results["total_rules_checked"],
-            "rules_passing": results["rules_passing"],
-            "rules_failing": results["rules_failing"],
-            "overall_score": results["overall_score"],
-            "status": results["status"],
-            "results": results["results"][:20],
-        },
-        "records": len(df),
-    })
-
-
-@app.post("/api/{session_id}/phone")
-async def run_phone(session_id: str):
-    """Run phone normalization and validation."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    df = session["df_current"].copy()
-    audit = session["audit"]
-
-    df = normalize_phones_in_dataframe(df, audit)
-    session["df_current"] = df
-    session["stages_completed"].append("phone")
-
-    phone_cols = [c for c in df.columns if "_e164" in c]
-    valid_count = 0
-    for col in [c for c in df.columns if "_valid" in c and "phone" in c.lower()]:
-        if col in df.columns:
-            valid_count += int(df[col].apply(lambda x: x is True or str(x).lower() == "true").sum())
-
-    normalized_count = 0
-    for col in phone_cols:
-        normalized_count += int(df[col].apply(lambda x: bool(x) and str(x) not in ("", "None", "nan")).sum())
-
-    return JSONResponse({
-        "status": "ok",
-        "phone_columns_processed": len(phone_cols),
-        "valid_phones": valid_count,
-        "phones_normalized": normalized_count,
-        "records": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
-
-
-@app.post("/api/{session_id}/lead-to-account")
-async def run_lead_to_account(session_id: str):
-    """Run lead-to-account matching."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
+def _stage_lead_to_account(session_id: str, session: dict) -> dict:
     df = session["df_current"].copy()
 
     # Find the best domain field
@@ -1616,149 +1800,406 @@ async def run_lead_to_account(session_id: str):
 
     df = lead_to_account_match(df, domain_field=domain_field, company_field=company_field)
     session["df_current"] = df
-    session["stages_completed"].append("lead_to_account")
+    _mark(session, "lead_to_account")
 
-    matched = int(df["account_id"].notna().sum()) if "account_id" in df.columns else 0
-    unique_accounts = df["account_id"].nunique() if "account_id" in df.columns else 0
-
-    return JSONResponse({
+    matched = int(df["account_id"].map(engine_columns.is_filled).sum()) if "account_id" in df.columns else 0
+    unique_accounts = int(df["account_id"].nunique()) if "account_id" in df.columns else 0
+    notes = []
+    if domain_field not in df.columns and company_field not in df.columns:
+        notes.append("Run Normalize first: accounts are grouped by the cleaned company domain and name.")
+    else:
+        notes.append("No account list was supplied, so leads are grouped into accounts by company domain, "
+                     "then by similar company name.")
+    focus = _identity_columns(df) + [c for c in engine_columns.company_columns(df)[:1]] + [
+        "account_id", "account_match_method", "account_match_score"]
+    return {
         "status": "ok",
         "leads_matched": matched,
         "unique_accounts": unique_accounts,
         "records": len(df),
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
+        "focus_columns": [c for c in focus if c in df.columns],
+        "notes": notes,
+        "preview": _preview(df),
+    }
+
+
+def _stage_rules(session_id: str, session: dict) -> dict:
+    df = session["df_current"]
+    results = run_validation_rules(df)
+    session["stats"]["validation"] = results
+    _mark(session, "rules")
+    return {
+        "status": "ok",
+        "validation": {
+            "total_rules_checked": results["total_rules_checked"],
+            "rules_passing": results["rules_passing"],
+            "rules_failing": results["rules_failing"],
+            "overall_score": results["overall_score"],
+            "status": results["status"],
+            "results": results["results"][:20],
+        },
+        "records": len(df),
+    }
+
+
+def _stage_health(session_id: str, session: dict) -> dict:
+    df = session["df_current"]
+    validation_results = session["stats"].get("validation")
+    compliance_report = session["stats"].get("compliance")
+    health = compute_health_score(df, validation_results, compliance_report)
+    session["stats"]["health"] = health
+    _mark(session, "health")
+    notes = [f"{name} was not measured: {how}." for name, how in (health.get("not_measured") or {}).items()]
+    if notes:
+        notes.append("Parts that were not measured are left out of the overall score, not counted as zero.")
+    return {
+        "status": "ok",
+        "health": health,
+        "records": len(df),
+        "notes": notes,
+    }
+
+
+def _email_security(session_id: str, session: dict) -> dict:
+    df = session["df_current"]
+    domains: list[str] = []
+    for col in [c for c in df.columns if str(c).endswith("_canonical")]:
+        domains += [engine_columns.text(v).lower() for v in df[col]]
+    email_col = engine_columns.primary_email_column(df)
+    if email_col:
+        domains += [engine_columns.text(v).lower().rsplit("@", 1)[-1] for v in df[email_col]
+                    if "@" in engine_columns.text(v)]
+    distinct = list(dict.fromkeys(d for d in domains if d and "." in d))
+    if not distinct:
+        return {"status": "ok", "message": "No email or website column found", "domains_checked": 0,
+                "results": [], "notes": ["This list has no email or website column, so there are no domains to check."]}
+
+    limit = 20
+    started = time.time()
+    results = []
+    for domain in distinct[:limit]:
+        if time.time() - started > VALIDATE_BUDGET_SECONDS:
+            break
+        results.append(check_dmarc_spf_dkim(domain))
+    looked_up = sum(1 for r in results if r.get("checked"))
+    notes = []
+    if len(distinct) > len(results):
+        notes.append(f"Checked the first {len(results)} of {len(distinct)} distinct domains.")
+    if looked_up < len(results):
+        notes.append(f"{len(results) - looked_up} domains were not looked up (example or test domains, "
+                     "or DNS could not be reached). See dkim_note on each result.")
+    return {
+        "status": "ok",
+        "domains_checked": looked_up,
+        "domains_listed": len(results),
+        "results": results,
+        "notes": notes,
+    }
+
+
+# One entry per pipeline stage: (route name, stage key, function)
+_STAGES = [
+    ("normalize", "normalize", _stage_normalize),
+    ("phone", "phone", _stage_phone),
+    ("deduplicate", "deduplicate", _stage_deduplicate),
+    ("validate", "validate", _stage_validate),
+    ("enrich", "enrich", _stage_enrich),
+    ("classify", "classify", _stage_classify),
+    ("score", "score", _stage_score),
+    ("compliance", "compliance", _stage_compliance),
+    ("icp", "icp", _stage_icp),
+    ("lead-to-account", "lead_to_account", _stage_lead_to_account),
+    ("monitor", "monitor", _stage_monitor),
+    ("rules", "rules", _stage_rules),
+    ("health", "health", _stage_health),
+]
+
+
+async def _run_stage(function, session_id: str) -> JSONResponse:
+    """Run one stage off the event loop, so a slow lookup never freezes the server for other visitors."""
+    started = time.time()
+    payload = await run_in_threadpool(function, session_id, sessions[session_id])
+    payload["elapsed_seconds"] = round(time.time() - started, 2)
+    payload["stages_completed"] = list(sessions[session_id]["stages_completed"])
+    return JSONResponse(payload)
+
+
+@app.post("/api/load-sample")
+async def load_sample(request: Request):
+    """Load the built-in sample dataset (200 fictional records)."""
+    df = await run_in_threadpool(load_sample_data)
+    session_id, profile = _new_session(df, "sample_leads.csv", request)
+    return JSONResponse({
+        "session_id": session_id,
+        "filename": f"sample_leads.csv ({len(df)} records)",
+        "records": len(df),
+        "fields": len(df.columns),
+        "columns": list(df.columns),
+        "profile": profile,
+        "notes": ["Fictional sample data. Every company uses a reserved .example domain, so Validate and "
+                  "Enrich have nothing real to look up for it."],
+        "preview": _preview(df, 15),
     })
+
+
+@app.post("/api/upload")
+async def upload_file(request: Request, file: UploadFile = File(...)):
+    """Upload a data file and return initial profile."""
+    name = Path(file.filename or "").name or "upload"
+    suffix = Path(name).suffix.lower()
+    if suffix not in SUPPORTED_FORMATS:
+        raise BadRequest(f"'{name}' is not a supported file type. Upload a CSV, TSV, JSON or XLSX file.", 415)
+
+    limit = int(MAX_UPLOAD_MB * 1024 * 1024)
+    content = await file.read(limit + 1)
+    if len(content) > limit:
+        raise BadRequest(f"'{name}' is larger than the {MAX_UPLOAD_MB:g} MB limit of this server. "
+                         "For bigger lists run the CLI on your own machine: forge run yourfile.csv", 413)
+    if not content.strip():
+        raise BadRequest(f"'{name}' is empty.")
+
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    try:
+        tmp.write(content)
+        tmp.close()
+        try:
+            df = await run_in_threadpool(load_file, tmp.name)
+        except DataLoadError as exc:
+            raise BadRequest(str(exc).replace(tmp.name, name)) from None
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+
+    if len(df) > MAX_ROWS:
+        raise BadRequest(f"'{name}' has {len(df):,} rows and the limit of this server is {MAX_ROWS:,}. "
+                         "For bigger lists run the CLI on your own machine: forge run yourfile.csv", 413)
+
+    renamed = dict(df.attrs.get("renamed_columns") or {})
+    session_id, profile = _new_session(df, name, request)
+    notes = []
+    if renamed:
+        pairs = ", ".join(f"'{old}' to {new}" for old, new in renamed.items())
+        notes.append(f"Column names were standardised so every step can find them: {pairs}. "
+                     "The data in them is unchanged.")
+    if not engine_columns.email_columns(df):
+        notes.append("No email column was recognised. Duplicates are matched on email first, so expect "
+                     "fewer merges. Email validation will have nothing to check.")
+    if not engine_columns.person_name_columns(df) and not engine_columns.company_columns(df):
+        notes.append("No name or company column was recognised (first_name, last_name, full_name, company). "
+                     "Rename your columns to these for best results.")
+    return JSONResponse({
+        "session_id": session_id,
+        "filename": name,
+        "records": len(df),
+        "fields": len(df.columns),
+        "columns": list(df.columns),
+        "renamed_columns": renamed,
+        "profile": profile,
+        "notes": notes,
+        "preview": _preview(df, 10),
+    })
+
+
+@app.post("/api/{session_id}/run-all")
+async def run_all_steps(session_id: str):
+    """Run every pipeline stage in order with a single call.
+
+    Executes: normalize, phone, deduplicate, validate, enrich, classify, score, compliance, icp,
+    lead-to-account, monitor, rules, health, then the extra insight steps (industry, buyer persona,
+    bounce risk, health centre scan). A step that fails is reported and the run carries on.
+    """
+    session = sessions[session_id]
+    results: dict = {}
+    errors: list[dict] = []
+    notes: list[str] = []
+    started = time.time()
+
+    for _, key, function in _STAGES:
+        try:
+            payload = await run_in_threadpool(function, session_id, session)
+            payload.pop("preview", None)
+            results[key] = payload
+            notes += [f"{key}: {note}" for note in payload.get("notes", [])]
+        except Exception as exc:
+            log.exception("run-all step %s failed", key)
+            errors.append({"step": key, "error": f"{type(exc).__name__}: {exc}"[:300]})
+
+    def extras() -> None:
+        steps = [
+            ("classify_industry", lambda df: classify_industries_in_df(df),
+             lambda out: {"classified": out.get("classified_count", 0)}),
+            ("buyer_persona", lambda df: classify_personas_in_df(df),
+             lambda out: {"personas_classified": out.get("total_classified", 0)}),
+            ("bounce_prediction", lambda df: predict_bounce(df),
+             lambda out: {"high_risk": out.get("high_risk_count", 0)}),
+        ]
+        for key, function, summarise in steps:
+            try:
+                new_df, out = function(session["df_current"])
+                session["df_current"] = new_df
+                _mark(session, key.replace("_", "-"))
+                results[key] = {"status": "ok", **summarise(out or {})}
+            except Exception as exc:
+                log.exception("run-all step %s failed", key)
+                errors.append({"step": key, "error": f"{type(exc).__name__}: {exc}"[:300]})
+        try:
+            report = data_health_center.full_scan(session["df_current"])
+            _mark(session, "health-scan")
+            results["health_scan"] = {
+                "status": "ok",
+                "health_grade": report.get("health_grade"),
+                "overall_score": report.get("overall_health_score"),
+                "total_issues": report.get("total_issues", 0),
+            }
+        except Exception as exc:
+            log.exception("run-all step health_scan failed")
+            errors.append({"step": "health_scan", "error": f"{type(exc).__name__}: {exc}"[:300]})
+
+    await run_in_threadpool(extras)
+
+    df = session["df_current"]
+    if df.columns.duplicated().any():
+        df = df.loc[:, ~df.columns.duplicated()]
+        session["df_current"] = df
+
+    # Names the first version of this endpoint used, kept so older callers still work
+    results.setdefault("standardize_titles", {"status": "ok", "titles_standardized": int(
+        (results.get("normalize", {}).get("values_changed", {}) or {}).get("title_standardized", 0))})
+    results.setdefault("phone_intel", {"status": "ok", "valid_phones": results.get("phone", {}).get("valid_phones", 0)})
+
+    steps_total = len(_STAGES) + 4
+    return JSONResponse({
+        "status": "ok",
+        "pipeline_complete": len(errors) == 0,
+        "steps_completed": steps_total - len(errors),
+        "steps_total": steps_total,
+        "results": results,
+        "errors": errors,
+        "notes": notes,
+        "records": len(df),
+        "final_records": len(df),
+        "final_columns": len(df.columns),
+        "stages_completed": list(session["stages_completed"]),
+        "health": results.get("health", {}).get("health"),
+        "tier_distribution": results.get("score", {}).get("tier_distribution", {}),
+        "icp_distribution": results.get("icp", {}).get("tier_distribution", {}),
+        "dedup": results.get("deduplicate", {}).get("stats"),
+        "compliance": results.get("compliance", {}).get("report"),
+        "decay": results.get("monitor", {}).get("decay_report"),
+        "elapsed_seconds": round(time.time() - started, 2),
+        "preview": _preview(df),
+    })
+
+
+@app.post("/api/{session_id}/normalize")
+async def run_normalize(session_id: str):
+    """Run normalization stage."""
+    return await _run_stage(_stage_normalize, session_id)
+
+
+@app.post("/api/{session_id}/deduplicate")
+async def run_deduplicate(session_id: str):
+    """Run deduplication stage."""
+    return await _run_stage(_stage_deduplicate, session_id)
+
+
+@app.post("/api/{session_id}/validate")
+async def run_validate(session_id: str):
+    """Run email validation stage."""
+    return await _run_stage(_stage_validate, session_id)
+
+
+@app.post("/api/{session_id}/enrich")
+async def run_enrich(session_id: str):
+    """Run enrichment stage."""
+    return await _run_stage(_stage_enrich, session_id)
+
+
+@app.post("/api/{session_id}/classify")
+async def run_classify(session_id: str):
+    """Run title classification stage."""
+    return await _run_stage(_stage_classify, session_id)
+
+
+@app.post("/api/{session_id}/score")
+async def run_score(session_id: str):
+    """Run AI-readiness / data quality scoring stage."""
+    return await _run_stage(_stage_score, session_id)
+
+
+@app.post("/api/{session_id}/monitor")
+async def run_monitor(session_id: str):
+    """Run freshness monitoring stage."""
+    return await _run_stage(_stage_monitor, session_id)
+
+
+@app.post("/api/{session_id}/compliance")
+async def run_compliance(session_id: str):
+    """Run compliance scan: PII detection, GDPR/CCPA flagging."""
+    return await _run_stage(_stage_compliance, session_id)
+
+
+@app.post("/api/{session_id}/icp")
+async def run_icp(session_id: str):
+    """Run ICP fit scoring."""
+    return await _run_stage(_stage_icp, session_id)
+
+
+@app.post("/api/{session_id}/health")
+async def run_health(session_id: str):
+    """Compute data health score."""
+    return await _run_stage(_stage_health, session_id)
+
+
+@app.post("/api/{session_id}/rules")
+async def run_rules(session_id: str):
+    """Run data validation rules engine."""
+    return await _run_stage(_stage_rules, session_id)
+
+
+@app.post("/api/{session_id}/phone")
+async def run_phone(session_id: str):
+    """Run phone normalization and validation."""
+    return await _run_stage(_stage_phone, session_id)
+
+
+@app.post("/api/{session_id}/lead-to-account")
+async def run_lead_to_account(session_id: str):
+    """Run lead-to-account matching."""
+    return await _run_stage(_stage_lead_to_account, session_id)
 
 
 @app.post("/api/{session_id}/email-security")
 async def run_email_security(session_id: str):
     """Check SPF/DKIM/DMARC for domains in the dataset."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
+    payload = await run_in_threadpool(_email_security, session_id, sessions[session_id])
+    return JSONResponse(payload)
 
+
+@app.get("/api/{session_id}/download")
+async def download_data(session_id: str, format: str = "csv"):
+    """Download the list as it stands now, as a file: csv (default), json or xlsx."""
     session = sessions[session_id]
     df = session["df_current"]
-
-    # Get unique domains
-    domain_col = None
-    for col in df.columns:
-        if "domain" in col.lower() and "canonical" in col.lower():
-            domain_col = col
-            break
-
-    if not domain_col:
-        return JSONResponse({"status": "ok", "message": "No domain column found", "results": []})
-
-    domains = df[domain_col].dropna().unique()[:20]  # Limit to 20
-    results = []
-    for domain in domains:
-        result = check_dmarc_spf_dkim(str(domain))
-        results.append(result)
-
-    return JSONResponse({
-        "status": "ok",
-        "domains_checked": len(results),
-        "results": results,
-    })
-
-
-@app.post("/api/{session_id}/run-all")
-async def run_all_stages(session_id: str):
-    """Run the entire pipeline in sequence."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
-    session = sessions[session_id]
-    config = _get_config()
-    audit = session["audit"]
-    results = {}
-
-    # 1. Normalize
-    session["df_current"] = normalize_dataframe(session["df_current"].copy(), config)
-    session["stages_completed"].append("normalize")
-
-    # 2. Phone
-    session["df_current"] = normalize_phones_in_dataframe(session["df_current"].copy(), audit)
-    session["stages_completed"].append("phone")
-
-    # 3. Deduplicate
-    df, dedup_stats = deduplicate(session["df_current"].copy(), config)
-    session["df_current"] = df
-    session["stages_completed"].append("deduplicate")
-    results["dedup"] = dedup_stats
-
-    # 4. Validate emails
-    session["df_current"] = validate_dataframe(session["df_current"].copy(), audit, skip_smtp=True)
-    session["stages_completed"].append("validate")
-
-    # 5. Enrich (limit to 5 in bulk mode for speed)
-    session["df_current"] = enrich_dataframe(session["df_current"].copy(), audit, max_records=5)
-    session["stages_completed"].append("enrich")
-
-    # 6. Classify
-    session["df_current"] = classify_titles_batch(session["df_current"].copy())
-    session["stages_completed"].append("classify")
-
-    # 7. Score
-    session["df_current"] = score_dataset(session["df_current"].copy(), config)
-    session["stages_completed"].append("score")
-
-    # 8. Compliance
-    df, compliance_report = apply_compliance(session["df_current"].copy())
-    session["df_current"] = df
-    session["stages_completed"].append("compliance")
-    results["compliance"] = compliance_report
-
-    # 9. ICP
-    session["df_current"] = score_icp_dataframe(session["df_current"].copy(), config.get("icp"))
-    session["stages_completed"].append("icp")
-
-    # 10. Lead-to-account
-    session["df_current"] = lead_to_account_match(session["df_current"].copy())
-    session["stages_completed"].append("lead_to_account")
-
-    # 11. Monitor
-    session["df_current"] = detect_stale_records(session["df_current"].copy())
-    decay_report = generate_decay_report(session["df_current"])
-    session["stages_completed"].append("monitor")
-    results["decay"] = decay_report
-
-    # 12. Rules
-    rules_results = run_validation_rules(session["df_current"])
-    results["rules"] = {
-        "overall_score": rules_results["overall_score"],
-        "rules_passing": rules_results["rules_passing"],
-        "rules_failing": rules_results["rules_failing"],
-    }
-
-    # 13. Health
-    health = compute_health_score(session["df_current"], rules_results, compliance_report)
-    results["health"] = health
-
-    session["stats"] = results
-
-    df = session["df_current"]
-
-    # Deduplicate column names if any
-    if df.columns.duplicated().any():
-        df = df.loc[:, ~df.columns.duplicated()]
-        session["df_current"] = df
-
-    tier_dist = df["tier"].value_counts().to_dict() if "tier" in df.columns else {}
-    icp_dist = df["icp_tier"].value_counts().to_dict() if "icp_tier" in df.columns else {}
-
-    return JSONResponse({
-        "status": "ok",
-        "records": len(df),
-        "stages_completed": session["stages_completed"],
-        "health": health,
-        "tier_distribution": tier_dist,
-        "icp_distribution": icp_dist,
-        "dedup": dedup_stats,
-        "compliance": compliance_report,
-        "decay": decay_report,
-        "preview": json.loads(df.head(10).to_json(orient="records", default_handler=str)),
-    })
+    stem = "cleaned_" + (re.sub(r"[^A-Za-z0-9_-]+", "_", Path(str(session.get("source") or "list")).stem)[:60]
+                         or "list")
+    fmt = str(format).strip().lower()
+    if fmt == "csv":
+        content, media = df.to_csv(index=False).encode("utf-8-sig"), "text/csv; charset=utf-8"
+    elif fmt == "json":
+        content = json.dumps(_clean(df.to_dict(orient="records")), indent=2, ensure_ascii=False).encode("utf-8")
+        media = "application/json"
+    elif fmt == "xlsx":
+        buffer = io.BytesIO()
+        await run_in_threadpool(lambda: df.to_excel(buffer, index=False))
+        content = buffer.getvalue()
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    else:
+        raise BadRequest("format must be csv, json or xlsx")
+    return Response(content=content, media_type=media,
+                    headers={"Content-Disposition": f'attachment; filename="{stem}.{fmt}"'})
 
 
 @app.get("/api/{session_id}/export")
@@ -1798,16 +2239,20 @@ async def get_data(session_id: str):
 
 
 @app.get("/api/{session_id}/audit")
-async def get_audit(session_id: str):
-    """Get audit log."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
+async def get_audit(session_id: str, full: bool = False, download: bool = False):
+    """Get the audit log: the last 50 changes, or every change with ?full=true (or ?download=true for a file)."""
     session = sessions[session_id]
-    return JSONResponse({
+    entries = session["audit"].entries
+    payload = {
         "summary": session["audit"].summary,
-        "entries": session["audit"].entries[-50:],  # Last 50
-    })
+        "total_entries": len(entries),
+        "entries": entries if (full or download) else entries[-50:],
+    }
+    if download:
+        return Response(content=json.dumps(_clean(payload), indent=2).encode("utf-8"),
+                        media_type="application/json",
+                        headers={"Content-Disposition": 'attachment; filename="audit_log.json"'})
+    return JSONResponse(payload)
 
 
 @app.post("/api/{session_id}/segments")
@@ -1819,7 +2264,7 @@ async def run_segments(session_id: str, request: Request):
     session = sessions[session_id]
     df = session["df_current"]
 
-    body = await request.json() if request.headers.get("content-type") == "application/json" else {}
+    body = await _body(request)
     segment_config = body.get("segment")
 
     if segment_config:
@@ -1910,8 +2355,8 @@ async def run_alerts(session_id: str):
 
 
 @app.post("/api/{session_id}/export-csv")
-async def export_csv(session_id: str):
-    """Export the processed dataset as CSV string."""
+async def export_csv_download(session_id: str):
+    """Export the processed dataset as a CSV file."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
@@ -1920,7 +2365,6 @@ async def export_csv(session_id: str):
 
     csv_data = df.to_csv(index=False)
 
-    from fastapi.responses import Response
     return Response(
         content=csv_data,
         media_type="text/csv",
@@ -1930,8 +2374,8 @@ async def export_csv(session_id: str):
 
 @app.post("/api/duplicate-check")
 async def duplicate_check(request: Request):
-    """Real-time duplicate prevention — check if a record already exists."""
-    body = await request.json()
+    """Real-time duplicate prevention: check if a record already exists."""
+    body = await _body(request)
     email = body.get("email", "").strip().lower()
     session_id = body.get("session_id")
 
@@ -1965,33 +2409,34 @@ async def duplicate_check(request: Request):
 
 @app.post("/api/webhook/enrich")
 async def webhook_enrich(request: Request):
-    """Webhook endpoint — enrich a single record on form submit / CRM trigger."""
-    body = await request.json()
+    """Webhook endpoint: enrich a single record on form submit / CRM trigger."""
+    body = await _body(request)
 
     # Create a temporary single-record DataFrame
-    record = {k: v for k, v in body.items() if k != "config"}
-    df = pd.DataFrame([record])
+    record = {k: v for k, v in body.items() if k != "config" and not isinstance(v, (dict, list))}
+    if not record:
+        raise BadRequest('Send the record as a JSON object, for example {"email": "...", "company": "..."}.')
 
-    config = _get_config()
-    audit = AuditLog()
+    def work() -> dict:
+        df = pd.DataFrame([record])
+        config = _get_config()
+        audit = AuditLog()
+        df = normalize_dataframe(df, config)                 # clean formats
+        df = normalize_phones_in_dataframe(df, audit)        # phone to E.164
+        df = validate_dataframe(df, audit, skip_smtp=True)   # email checks (no SMTP, for speed)
+        note = (df.attrs.get("validation") or {}).get("note")
+        df.attrs.clear()
+        df = score_icp_dataframe(df, config.get("icp"))      # ICP fit
+        result = _clean(df.to_dict(orient="records"))[0]
+        if note:
+            result["validation_note"] = note
+        return result
 
-    # Run normalization
-    df = normalize_dataframe(df, config)
-
-    # Run phone normalization
-    df = normalize_phones_in_dataframe(df, audit)
-
-    # Run email validation (skip SMTP for speed)
-    df = validate_dataframe(df, audit, skip_smtp=True)
-
-    # Run ICP scoring
-    df = score_icp_dataframe(df, config.get("icp"))
+    result = await run_in_threadpool(work)
 
     # Check suppression list
-    email = body.get("email", "")
+    email = str(body.get("email", ""))
     is_suppressed, suppression_reason = suppression_list.is_suppressed(email)
-
-    result = json.loads(df.to_json(orient="records", default_handler=str))[0]
     result["is_suppressed"] = is_suppressed
     result["suppression_reason"] = suppression_reason
 
@@ -2004,22 +2449,33 @@ async def webhook_enrich(request: Request):
 @app.post("/api/suppression/add")
 async def add_to_suppression(request: Request):
     """Add emails to the suppression list."""
-    body = await request.json()
+    body = await _body(request)
     emails = body.get("emails", [])
-    list_type = body.get("type", "bounce")  # bounce, optout, complaint
+    if isinstance(emails, str):
+        emails = [emails]
+    if not isinstance(emails, list):
+        raise BadRequest("'emails' must be a list of email addresses")
+    list_type = str(body.get("type", "bounce")).strip().lower()  # bounce, optout, complaint
+    list_type = {"bounces": "bounce", "optouts": "optout", "opt-out": "optout", "opt_out": "optout",
+                 "complaints": "complaint"}.get(list_type, list_type)
+    if list_type not in ("bounce", "optout", "complaint"):
+        raise BadRequest(f"Unknown list type {list_type!r}. Use bounce, optout or complaint")
     reason = body.get("reason", "api_import")
 
+    added = 0
     for email in emails:
         if list_type == "bounce":
-            suppression_list.add_bounce(email, "hard", reason)
+            ok = suppression_list.add_bounce(email, str(body.get("bounce_type", "hard")), reason)
         elif list_type == "optout":
-            suppression_list.add_optout(email, reason)
-        elif list_type == "complaint":
-            suppression_list.add_complaint(email, reason)
+            ok = suppression_list.add_optout(email, str(body.get("source", "api")), reason)
+        else:
+            ok = suppression_list.add_complaint(email, str(body.get("complaint_type", "spam")))
+        added += 1 if ok else 0
 
     return JSONResponse({
         "status": "ok",
-        "added": len(emails),
+        "added": added,
+        "skipped": len(emails) - added,   # blank or unusable entries
         "list_type": list_type,
         "summary": suppression_list.get_summary(),
     })
@@ -2038,7 +2494,7 @@ async def get_suppression_list():
 @app.post("/api/suppression/check")
 async def check_suppression(request: Request):
     """Check if an email is suppressed."""
-    body = await request.json()
+    body = await _body(request)
     email = body.get("email", "")
     is_suppressed, reason = suppression_list.is_suppressed(email)
     return JSONResponse({
@@ -2096,7 +2552,7 @@ async def run_revenue_estimate(session_id: str):
 
 @app.post("/api/{session_id}/profiling")
 async def run_profiling(session_id: str):
-    """Generate statistical profile of the dataset — distributions, outliers, patterns."""
+    """Generate statistical profile of the dataset: distributions, outliers, patterns."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
@@ -2142,7 +2598,7 @@ async def run_anomaly_detection(session_id: str):
 
 @app.post("/api/{session_id}/undo")
 async def undo_operation(session_id: str):
-    """Undo the last operation — restore previous state."""
+    """Undo the last operation: restore previous state."""
     if session_id not in rollback_managers:
         return JSONResponse({"error": "No history available for this session"}, status_code=404)
 
@@ -2193,7 +2649,7 @@ async def rollback_to_snapshot(session_id: str, request: Request):
     if session_id not in rollback_managers:
         return JSONResponse({"error": "No history available"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     snapshot_id = body.get("snapshot_id")
     if not snapshot_id:
         return JSONResponse({"error": "snapshot_id required"}, status_code=400)
@@ -2240,7 +2696,7 @@ async def validate_data_contract(session_id: str, request: Request):
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
     try:
-        body = await request.json()
+        body = await _body(request)
     except Exception:
         body = {}
     contract_data = body.get("contract") if body else None
@@ -2288,7 +2744,7 @@ async def get_identity_stats():
 @app.post("/api/identity/search")
 async def search_identity(request: Request):
     """Search the identity graph by email, name, or company."""
-    body = await request.json()
+    body = await _body(request)
     query = body.get("query", "")
     results = identity_graph.search(query)
     # Ensure JSON-serializable (handle NaN, None, etc.)
@@ -2305,7 +2761,7 @@ async def run_scoring_model(session_id: str, request: Request):
     session = sessions[session_id]
     df = session["df_current"]
 
-    body = await request.json() if request.headers.get("content-type") == "application/json" else {}
+    body = await _body(request)
     model_type = body.get("model", "gtm")
 
     if model_type == "gtm":
@@ -2343,7 +2799,7 @@ async def get_cache_stats():
 @app.post("/api/cache/lookup")
 async def cache_lookup(request: Request):
     """Look up a cached verification result."""
-    body = await request.json()
+    body = await _body(request)
     category = body.get("category", "email_verification")
     identifier = body.get("identifier", "")
     result = verification_cache.get(category, identifier)
@@ -2362,11 +2818,11 @@ async def get_lineage(session_id: str):
 
 @app.post("/api/{session_id}/query")
 async def natural_language_query(session_id: str, request: Request):
-    """Natural language query — ask questions about your data in plain English."""
+    """Natural language query: ask questions about your data in plain English."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     query = body.get("query", "")
 
     if not query:
@@ -2382,7 +2838,7 @@ async def natural_language_query(session_id: str, request: Request):
 
 @app.post("/api/{session_id}/waterfall")
 async def run_waterfall_enrichment(session_id: str):
-    """Run waterfall enrichment — tries multiple providers in sequence."""
+    """Run waterfall enrichment: tries multiple providers in sequence."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
@@ -2409,7 +2865,7 @@ async def run_lookalike(session_id: str, request: Request):
     session = sessions[session_id]
     df = session["df_current"]
 
-    body = await request.json() if request.headers.get("content-type") == "application/json" else {}
+    body = await _body(request)
     seed_filter = body.get("seed_filter")  # e.g. {"icp_tier": "A"}
     top_n = body.get("top_n", 20)
 
@@ -2426,7 +2882,7 @@ async def run_lookalike(session_id: str, request: Request):
 @app.post("/api/scheduler/create")
 async def create_schedule(request: Request):
     """Create a recurring enrichment schedule."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "default_schedule")
     interval = body.get("interval", "daily")
     stages = body.get("stages") or body.get("operations")
@@ -2455,7 +2911,7 @@ async def delete_schedule(schedule_id: str):
 @app.post("/api/auth/keys/create")
 async def create_api_key(request: Request):
     """Create a new API key."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "default")
     scopes = body.get("scopes", ["read", "write"])
     rate_limit = body.get("rate_limit", 100)
@@ -2464,7 +2920,7 @@ async def create_api_key(request: Request):
     return JSONResponse({
         "status": "ok",
         "api_key": key,
-        "message": "Store this key safely — it won't be shown again",
+        "message": "Store this key safely: it won't be shown again",
     })
 
 
@@ -2477,7 +2933,7 @@ async def list_api_keys():
 @app.post("/api/auth/keys/validate")
 async def validate_api_key(request: Request):
     """Validate an API key."""
-    body = await request.json()
+    body = await _body(request)
     key = body.get("key", "")
     is_valid, info = api_key_manager.validate_key(key)
     return JSONResponse({
@@ -2495,7 +2951,7 @@ async def suppress_records(session_id: str, request: Request):
 
     session = sessions[session_id]
     df = session["df_current"].copy()
-    body = await request.json()
+    body = await _body(request)
     rules = body.get("rules", [])
 
     suppressed_count = 0
@@ -2612,7 +3068,7 @@ async def apply_column_mapping(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     mappings = body.get("mappings", {})
 
     session = sessions[session_id]
@@ -2638,7 +3094,7 @@ async def create_segment(session_id: str, request: Request):
 
     session = sessions[session_id]
     df = session["df_current"]
-    body = await request.json()
+    body = await _body(request)
     rules = body.get("rules", [])
 
     mask = pd.Series(True, index=df.index)
@@ -2774,7 +3230,7 @@ async def run_custom_rules(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     rules = body.get("rules", [])
     df = sessions[session_id]["df_current"]
 
@@ -2821,7 +3277,7 @@ async def run_custom_rules(session_id: str, request: Request):
 @app.post("/api/compare")
 async def compare_sessions(request: Request):
     """Compare two or more sessions side by side."""
-    body = await request.json()
+    body = await _body(request)
     session_ids = body.get("session_ids", [])
 
     comparisons = []
@@ -2878,7 +3334,7 @@ async def enforce_retention(session_id: str):
 @app.post("/api/retention/policies")
 async def manage_retention_policies(request: Request):
     """Add or list retention policies."""
-    body = await request.json()
+    body = await _body(request)
     action = body.get("action", "list")
 
     if action == "add":
@@ -2902,7 +3358,7 @@ async def apply_lookup(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     table_name = body.get("table", "country")
     column = body.get("column", "")
 
@@ -2931,7 +3387,7 @@ async def list_lookup_tables():
 @app.post("/api/lookup/tables")
 async def create_lookup_table(request: Request):
     """Create a custom lookup table."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "custom")
     mappings = body.get("mappings", {})
     case_sensitive = body.get("case_sensitive", False)
@@ -2960,7 +3416,7 @@ async def capture_drift_snapshot(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json() if request.headers.get("content-type") == "application/json" else {}
+    body = await _body(request)
     label = body.get("label", f"snapshot_{session_id}")
 
     df = sessions[session_id]["df_current"]
@@ -2975,7 +3431,7 @@ async def run_bulk_update(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     field = body.get("field", "")
     value = body.get("value")
     condition = body.get("condition")
@@ -2984,7 +3440,7 @@ async def run_bulk_update(session_id: str, request: Request):
     df, affected = bulk_update(session["df_current"], field, value, condition)
     session["df_current"] = df
 
-    return JSONResponse({"status": "ok", "records_affected": affected})
+    return _report(df, {"status": "ok", "records_affected": affected}, applied=affected > 0)
 
 
 @app.post("/api/{session_id}/bulk/clear")
@@ -2993,7 +3449,7 @@ async def run_bulk_clear(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     fields = body.get("fields", [])
     condition = body.get("condition")
 
@@ -3001,7 +3457,7 @@ async def run_bulk_clear(session_id: str, request: Request):
     df, affected = bulk_clear(session["df_current"], fields, condition)
     session["df_current"] = df
 
-    return JSONResponse({"status": "ok", "records_affected": affected})
+    return _report(df, {"status": "ok", "records_affected": affected}, applied=affected > 0)
 
 
 @app.post("/api/{session_id}/bulk/transform")
@@ -3010,7 +3466,7 @@ async def run_bulk_transform(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     field = body.get("field", "")
     operation = body.get("operation", "trim")
     params = body.get("params", {})
@@ -3019,7 +3475,8 @@ async def run_bulk_transform(session_id: str, request: Request):
     df, affected = bulk_transform(session["df_current"], field, operation, params)
     session["df_current"] = df
 
-    return JSONResponse({"status": "ok", "operation": operation, "records_affected": affected})
+    return _report(df, {"status": "ok", "operation": operation, "records_affected": affected},
+                   applied=affected > 0)
 
 
 @app.post("/api/{session_id}/routing")
@@ -3028,7 +3485,7 @@ async def route_leads(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json() if request.headers.get("content-type") == "application/json" else {}
+    body = await _body(request)
 
     # Configure routing if provided
     if body.get("rules"):
@@ -3062,7 +3519,7 @@ async def add_computed_columns(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     column_type = body.get("type", "completeness")
     name = body.get("name", "computed_column")
     config = body.get("config", {})
@@ -3086,7 +3543,7 @@ async def add_computed_columns(session_id: str, request: Request):
         return JSONResponse({"error": f"Unknown column type: {column_type}"}, status_code=400)
 
     session["df_current"] = df
-    return JSONResponse({
+    return _report(df, {
         "status": "ok",
         "column_added": name,
         "type": column_type,
@@ -3100,7 +3557,7 @@ async def detect_signals(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json() if request.headers.get("content-type") == "application/json" else {}
+    body = await _body(request)
 
     # Add custom signals if provided
     if body.get("custom_signals"):
@@ -3136,7 +3593,7 @@ async def export_format(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     fmt = body.get("format", "json")
     df = sessions[session_id]["df_current"]
 
@@ -3160,10 +3617,16 @@ async def export_format(session_id: str, request: Request):
         obj_type = body.get("object_type", "Lead")
         data = export_salesforce_ready(df, obj_type)
         return JSONResponse({"status": "ok", "format": "salesforce", "records": len(data), "preview": data[:5]})
+    elif fmt == "webhook":
+        data = export_webhook_payload(df, body.get("webhook_config") or {})
+        return JSONResponse(_safe_json({"status": "ok", "format": "webhook", "payloads": len(data),
+                                        "preview": data[:5],
+                                        "note": "Payloads are built for you to send. This engine sends nothing."}))
     elif fmt == "summary":
         return JSONResponse({"status": "ok", **get_export_summary(df)})
     else:
-        return JSONResponse({"error": f"Unknown format: {fmt}"}, status_code=400)
+        raise BadRequest(f"Unknown format: {fmt!r}. Use csv, json, jsonl, sql, hubspot, salesforce, "
+                         "webhook or summary")
 
 
 @app.post("/api/{session_id}/sandbox/create")
@@ -3196,7 +3659,7 @@ async def commit_sandbox(sandbox_id: str, request: Request):
     if not sandbox:
         return JSONResponse({"error": "Sandbox not found"}, status_code=404)
 
-    body = await request.json() if request.headers.get("content-type") == "application/json" else {}
+    body = await _body(request)
     target_session = body.get("session_id", "")
 
     if target_session and target_session in sessions:
@@ -3236,7 +3699,7 @@ async def assign_territories(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json() if request.headers.get("content-type") == "application/json" else {}
+    body = await _body(request)
 
     # Configure territories if provided
     if body.get("territories"):
@@ -3261,7 +3724,7 @@ async def transfer_territory(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     from_owner = body.get("from", "")
     to_owner = body.get("to", "")
 
@@ -3281,7 +3744,7 @@ async def list_territories():
 @app.post("/api/webhooks/register")
 async def register_webhook(request: Request):
     """Register an outbound webhook."""
-    body = await request.json()
+    body = await _body(request)
     webhook = webhook_manager.register(
         name=body.get("name", "webhook"),
         url=body.get("url", ""),
@@ -3301,7 +3764,7 @@ async def list_webhooks():
 @app.post("/api/webhooks/test")
 async def test_webhook(request: Request):
     """Send a test event to all matching webhooks."""
-    body = await request.json()
+    body = await _body(request)
     event = body.get("event", "test.ping")
     payload = body.get("payload", {"message": "Test webhook delivery"})
 
@@ -3318,7 +3781,7 @@ async def webhook_events():
 @app.post("/api/dsar/create")
 async def create_dsar(request: Request):
     """Create a DSAR (Data Subject Access Request)."""
-    body = await request.json()
+    body = await _body(request)
     email = body.get("email", "")
     request_type = body.get("type", "access")
     reason = body.get("reason", "")
@@ -3330,7 +3793,7 @@ async def create_dsar(request: Request):
 @app.post("/api/dsar/{request_id}/process")
 async def process_dsar(request_id: str, request: Request):
     """Process a DSAR request against a session's data."""
-    body = await request.json()
+    body = await _body(request)
     session_id = body.get("session_id", "")
 
     if session_id not in sessions:
@@ -3366,7 +3829,7 @@ async def detect_job_changes(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json() if request.headers.get("content-type") == "application/json" else {}
+    body = await _body(request)
     action = body.get("action", "detect")
 
     session = sessions[session_id]
@@ -3398,7 +3861,7 @@ async def list_rbac_roles():
 @app.post("/api/rbac/users")
 async def manage_rbac_users(request: Request):
     """Create or list users."""
-    body = await request.json()
+    body = await _body(request)
     action = body.get("action", "list")
 
     if action == "create":
@@ -3420,31 +3883,61 @@ async def manage_rbac_users(request: Request):
 
 
 @app.get("/api/{session_id}/review-queue")
-async def get_review_queue(session_id: str):
+async def get_review_queue(session_id: str, limit: int = 50):
     """Get pending duplicate pairs for human review."""
-    if session_id not in sessions:
-        return JSONResponse({"error": "Session not found"}, status_code=404)
-
     df = sessions[session_id]["df_current"]
 
-    # Generate review items if queue is empty
-    if not review_queue.get_pending():
-        review_queue.generate_from_dataframe(df)
+    # Nothing queued for this session yet: find the pairs the deduplication step would hold back
+    if not review_queue.items:
+        await run_in_threadpool(review_queue.generate_from_dataframe, df)
 
     return JSONResponse({
         "status": "ok",
-        "pending": review_queue.get_pending(10),
+        "pending": review_queue.get_pending(max(1, min(int(limit), 200))),
         "stats": review_queue.get_stats(),
     })
 
 
+def _apply_review_decision(session_id: str, item_id: str, decision: str, decided_by: str) -> dict:
+    session = sessions[session_id]
+    df, result = review_queue.apply_decision(session["df_current"], item_id, decision, decided_by)
+    if not result.get("decided"):
+        raise BadRequest(result.get("error") or "The decision could not be recorded.")
+    if result.get("merged"):
+        _snapshot(session_id, session["df_current"], "before_review_merge")
+        session["df_current"] = df
+    return {"status": "ok", **result, "records": len(session["df_current"]),
+            "remaining": review_queue.get_stats().get("pending_count", 0)}
+
+
+@app.post("/api/{session_id}/review-queue/decide")
+async def decide_review_for_session(session_id: str, request: Request):
+    """Decide one review pair: merged, not_duplicate or skipped. "merged" merges the two records."""
+    body = await _body(request)
+    item_id = str(body.get("id") or body.get("item_id") or "")
+    if not item_id:
+        raise BadRequest("Missing required field: 'id' (the id of the review item)")
+    result = _apply_review_decision(session_id, item_id, str(body.get("decision", "skipped")),
+                                    str(body.get("user", "anonymous")))
+    return JSONResponse(result)
+
+
 @app.post("/api/review-queue/decide")
 async def decide_review(request: Request):
-    """Make a decision on a review queue item (merge/skip/not_duplicate)."""
-    body = await request.json()
-    item_id = body.get("id", "")
-    decision = body.get("decision", "skipped")
-    decided_by = body.get("user", "anonymous")
+    """Make a decision on a review queue item (merged/skipped/not_duplicate).
+
+    Name the session in the body ("session_id") or the X-Session-Id header, and a
+    "merged" decision is applied to that session's list.
+    """
+    body = await _body(request)
+    item_id = str(body.get("id") or body.get("item_id") or "")
+    decision = str(body.get("decision", "skipped"))
+    decided_by = str(body.get("user", "anonymous"))
+
+    session_id = body.get("session_id") or request.headers.get("x-session-id")
+    if session_id and session_id in sessions:
+        _workspace.set(session_id)
+        return JSONResponse(_apply_review_decision(session_id, item_id, decision, decided_by))
 
     success = review_queue.decide(item_id, decision, decided_by)
     return JSONResponse({"status": "ok", "decided": success, "remaining": len(review_queue.get_pending())})
@@ -3452,7 +3945,7 @@ async def decide_review(request: Request):
 
 @app.get("/api/{session_id}/recommendations")
 async def get_recommendations(session_id: str):
-    """Get AI-powered data quality recommendations."""
+    """Get rule-based data quality recommendations."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
@@ -3533,7 +4026,7 @@ async def get_anomalies(session_id: str):
 
 @app.get("/api/{session_id}/contract/generate")
 async def get_contract(session_id: str):
-    """GET version — auto-generate a data contract."""
+    """GET version: auto-generate a data contract."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
@@ -3619,7 +4112,7 @@ async def get_tld_country(session_id: str):
 @app.post("/api/consent/record")
 async def record_consent(request: Request):
     """Record consent for a contact/channel."""
-    body = await request.json()
+    body = await _body(request)
     email = body.get("email")
     channel = body.get("channel", "email")
     status = body.get("status", "opted_in")
@@ -3635,7 +4128,7 @@ async def record_consent(request: Request):
 @app.post("/api/consent/bulk-opt-in")
 async def bulk_opt_in(request: Request):
     """Bulk opt-in emails."""
-    body = await request.json()
+    body = await _body(request)
     emails = body.get("emails", [])
     channel = body.get("channel", "email")
     source = body.get("source", "import")
@@ -3647,7 +4140,7 @@ async def bulk_opt_in(request: Request):
 @app.post("/api/consent/bulk-opt-out")
 async def bulk_opt_out(request: Request):
     """Bulk opt-out emails."""
-    body = await request.json()
+    body = await _body(request)
     emails = body.get("emails", [])
     channel = body.get("channel", "email")
     source = body.get("source", "unsubscribe")
@@ -3678,6 +4171,9 @@ async def apply_consent_to_session(session_id: str):
 
     df = sessions[session_id]["df_current"]
     df_with_consent = consent_manager.apply_to_dataframe(df)
+    problems = _take_problems(df_with_consent)
+    if problems:
+        return _error(400, " ".join(problems))
     sessions[session_id]["df_current"] = df_with_consent
 
     return JSONResponse({
@@ -3692,11 +4188,14 @@ async def filter_contactable(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     channel = body.get("channel", "email")
 
     df = sessions[session_id]["df_current"]
     df_filtered = consent_manager.filter_contactable(df, channel)
+    problems = _take_problems(df_filtered)
+    if problems:
+        return _error(400, " ".join(problems))
 
     return JSONResponse({
         "status": "ok",
@@ -3714,11 +4213,11 @@ async def run_predictive_score(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     target_col = body.get("target_col")
 
     df = sessions[session_id]["df_current"]
-    df_scored, summary = auto_score(df, target_col)
+    df_scored, summary = auto_score(df, target_col, scorer=predictive_scorer._current())
     sessions[session_id]["df_current"] = df_scored
 
     return JSONResponse(_safe_json({
@@ -3729,12 +4228,12 @@ async def run_predictive_score(session_id: str, request: Request):
 
 @app.get("/api/{session_id}/predictive-score")
 async def get_predictive_score(session_id: str):
-    """GET version — train and apply predictive scoring with defaults."""
+    """GET version: train and apply predictive scoring with defaults."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
     df = sessions[session_id]["df_current"]
-    df_scored, summary = auto_score(df)
+    df_scored, summary = auto_score(df, scorer=predictive_scorer._current())
     sessions[session_id]["df_current"] = df_scored
 
     return JSONResponse(_safe_json({
@@ -3813,7 +4312,7 @@ async def recover_tombstone(tombstone_id: str):
 @app.post("/api/tombstones/purge")
 async def purge_tombstones(request: Request):
     """Purge expired tombstones."""
-    body = await request.json()
+    body = await _body(request)
     max_age_days = body.get("max_age_days", 365)
     purged = tombstone_manager.purge_expired(max_age_days)
     return JSONResponse({"status": "ok", "purged_count": purged})
@@ -3825,7 +4324,7 @@ async def archive_to_tombstone(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     indices = body.get("indices", [])
     reason = body.get("reason", "manual_archive")
     action = body.get("action", "deleted")
@@ -3852,7 +4351,7 @@ async def check_duplicate(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     record = body.get("record", body)
     df = sessions[session_id]["df_current"]
     result = duplicate_blocker.check_record(record, df)
@@ -3866,7 +4365,7 @@ async def check_duplicate_batch(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     records = body.get("records", [])
     df = sessions[session_id]["df_current"]
     results = duplicate_blocker.check_batch(records, df)
@@ -3900,7 +4399,7 @@ async def associate_by_domain(session_id: str):
 @app.post("/api/templates/create")
 async def create_template(request: Request):
     """Create a custom standardization template."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "Custom Template")
     description = body.get("description", "")
     rules = body.get("rules", [])
@@ -3915,7 +4414,7 @@ async def apply_template(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     template_id = body.get("template_id", body.get("template_name", ""))
 
     df = sessions[session_id]["df_current"]
@@ -3961,7 +4460,7 @@ async def filter_spam_traps_endpoint(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     risk_level = body.get("remove_risk", "high")
 
     df = sessions[session_id]["df_current"]
@@ -4011,7 +4510,7 @@ async def cross_object_dedup(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     other_session = body.get("other_session_id", session_id)
     match_field = body.get("match_field", "email")
 
@@ -4045,7 +4544,7 @@ async def run_probabilistic_match(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     threshold = body.get("threshold", 0.75)
 
     df = sessions[session_id]["df_current"]
@@ -4065,7 +4564,7 @@ async def probabilistic_check_record(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     record = body.get("record", body)
     df = sessions[session_id]["df_current"]
     matches = probabilistic_matcher.find_matches(record, df)
@@ -4084,7 +4583,7 @@ async def run_propensity(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     outcome_col = body.get("outcome_col")
 
     df = sessions[session_id]["df_current"]
@@ -4096,7 +4595,7 @@ async def run_propensity(session_id: str, request: Request):
 
 @app.get("/api/{session_id}/propensity")
 async def get_propensity(session_id: str):
-    """GET version — compute propensity scores with defaults."""
+    """GET version: compute propensity scores with defaults."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
@@ -4112,7 +4611,7 @@ async def get_propensity(session_id: str):
 @app.post("/api/prompts/render")
 async def render_prompt(request: Request):
     """Render a prompt with given context."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "")
     context = body.get("context", {})
 
@@ -4123,7 +4622,7 @@ async def render_prompt(request: Request):
 @app.post("/api/prompts/create")
 async def create_prompt(request: Request):
     """Create a new managed prompt."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "")
     description = body.get("description", "")
     category = body.get("category", "general")
@@ -4139,7 +4638,7 @@ async def create_prompt(request: Request):
 @app.post("/api/prompts/update")
 async def update_prompt(request: Request):
     """Add a new version to an existing prompt."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "")
     template = body.get("template", "")
 
@@ -4157,6 +4656,9 @@ async def run_account_scoring(session_id: str):
 
     df = sessions[session_id]["df_current"]
     df_scored = account_scorer.score_accounts(df)
+    problems = _take_problems(df_scored)
+    if problems:
+        return _error(400, " ".join(problems))
     sessions[session_id]["df_current"] = df_scored
 
     summary = account_scorer.get_account_summary(df_scored)
@@ -4165,12 +4667,15 @@ async def run_account_scoring(session_id: str):
 
 @app.get("/api/{session_id}/account-score")
 async def get_account_scoring(session_id: str):
-    """GET version — score accounts."""
+    """GET version: score accounts."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
     df = sessions[session_id]["df_current"]
     df_scored = account_scorer.score_accounts(df)
+    problems = _take_problems(df_scored)
+    if problems:
+        return _error(400, " ".join(problems))
     sessions[session_id]["df_current"] = df_scored
 
     summary = account_scorer.get_account_summary(df_scored)
@@ -4195,7 +4700,7 @@ async def assign_lifecycle(session_id: str):
 
 @app.get("/api/{session_id}/lifecycle")
 async def get_lifecycle(session_id: str):
-    """GET version — assign lifecycle stages."""
+    """GET version: assign lifecycle stages."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
@@ -4238,7 +4743,7 @@ async def run_workflows(session_id: str):
 @app.post("/api/workflows/create")
 async def create_workflow(request: Request):
     """Create a new workflow."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "")
     description = body.get("description", "")
     triggers = body.get("triggers", [])
@@ -4265,7 +4770,7 @@ async def assess_jurisdiction(session_id: str):
 
 @app.get("/api/{session_id}/jurisdiction")
 async def get_jurisdiction(session_id: str):
-    """GET version — assess jurisdiction."""
+    """GET version: assess jurisdiction."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
@@ -4282,7 +4787,7 @@ async def check_jurisdiction_compliance(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     jurisdiction = body.get("jurisdiction", "GDPR")
 
     df = sessions[session_id]["df_current"]
@@ -4299,7 +4804,7 @@ async def run_dynamic_scoring(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     profile = body.get("profile")
 
     df = sessions[session_id]["df_current"]
@@ -4309,6 +4814,9 @@ async def run_dynamic_scoring(session_id: str, request: Request):
     else:
         df_scored = dynamic_scoring_engine.score_all_profiles(df)
 
+    problems = _take_problems(df_scored)
+    if problems:
+        return _error(400, " ".join(problems))
     sessions[session_id]["df_current"] = df_scored
 
     # Summary
@@ -4331,7 +4839,7 @@ async def run_dynamic_scoring(session_id: str, request: Request):
 
 @app.get("/api/{session_id}/dynamic-score")
 async def get_dynamic_scoring(session_id: str):
-    """GET version — score with all profiles."""
+    """GET version: score with all profiles."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
@@ -4348,7 +4856,7 @@ async def get_dynamic_scoring(session_id: str):
 @app.post("/api/scoring-profiles/create")
 async def create_scoring_profile(request: Request):
     """Create a new scoring profile."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "")
     description = body.get("description", "")
     criteria = body.get("criteria", [])
@@ -4392,7 +4900,7 @@ async def lsh_search(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     query = body.get("query", "")
     top_n = body.get("top_n", 10)
 
@@ -4411,24 +4919,28 @@ async def run_match_config(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     profile_name = body.get("profile", "standard")
 
     df = sessions[session_id]["df_current"]
     matches = match_config_manager.run_profile(df, profile_name)
+    run_info = dict(match_config_manager.last_run_info or {})
+    if run_info.get("error"):
+        raise BadRequest(str(run_info["error"]))
 
     return JSONResponse(_safe_json({
         "status": "ok",
         "profile": profile_name,
         "matches_found": len(matches),
         "matches": matches[:20],
+        "run_info": run_info,   # includes how many rows were compared when the list is large
     }))
 
 
 @app.post("/api/match-config/create")
 async def create_match_profile(request: Request):
     """Create a custom match profile."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "")
     description = body.get("description", "")
     fields = body.get("fields", [])
@@ -4446,7 +4958,7 @@ async def run_speed_to_lead(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     reps = body.get("reps", ["rep_a", "rep_b", "rep_c"])
     speed_to_lead.configure_reps(reps)
 
@@ -4459,7 +4971,7 @@ async def run_speed_to_lead(session_id: str, request: Request):
 
 @app.get("/api/{session_id}/speed-to-lead")
 async def get_speed_to_lead(session_id: str):
-    """GET version — prioritize leads with default reps."""
+    """GET version: prioritize leads with default reps."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
@@ -4479,7 +4991,7 @@ async def preview_golden_record(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     indices = body.get("indices", [0, 1])
 
     df = sessions[session_id]["df_current"]
@@ -4495,7 +5007,7 @@ async def merge_golden_records(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     pairs = body.get("pairs", [[0, 1]])
     tuple_pairs = [(p[0], p[1]) for p in pairs]
 
@@ -4544,7 +5056,7 @@ async def evaluate_audiences(session_id: str):
 @app.post("/api/audiences/create")
 async def create_audience(request: Request):
     """Create a new audience."""
-    body = await request.json()
+    body = await _body(request)
     name = body.get("name", "")
     description = body.get("description", "")
     criteria = body.get("criteria", [])
@@ -4586,7 +5098,7 @@ async def get_negative_scoring(session_id: str):
 @app.post("/api/sync-health/record")
 async def record_sync_event(request: Request):
     """Record a sync event."""
-    body = await request.json()
+    body = await _body(request)
     event = sync_health_monitor.record_sync(
         source=body.get("source", "csv"),
         direction=body.get("direction", "inbound"),
@@ -4631,7 +5143,7 @@ async def filter_inactive_emails(session_id: str, request: Request):
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
 
-    body = await request.json()
+    body = await _body(request)
     risk = body.get("remove_risk", "high")
 
     df = sessions[session_id]["df_current"]
@@ -4646,7 +5158,7 @@ async def filter_inactive_emails(session_id: str, request: Request):
 @app.post("/api/enrichment-credits/record")
 async def record_enrichment_usage(request: Request):
     """Record enrichment credit usage."""
-    body = await request.json()
+    body = await _body(request)
     result = enrichment_credit_tracker.record_usage(
         provider=body.get("provider", "custom"),
         records=body.get("records", 1),
@@ -4659,7 +5171,7 @@ async def record_enrichment_usage(request: Request):
 @app.post("/api/enrichment-credits/check-budget")
 async def check_enrichment_budget(request: Request):
     """Check if budget allows an enrichment operation."""
-    body = await request.json()
+    body = await _body(request)
     result = enrichment_credit_tracker.check_budget(
         provider=body.get("provider", "custom"),
         records=body.get("records", 1),
@@ -4670,8 +5182,9 @@ async def check_enrichment_budget(request: Request):
 @app.post("/api/enrichment-credits/set-budget")
 async def set_enrichment_budget(request: Request):
     """Set enrichment budget limit."""
-    body = await request.json()
-    enrichment_credit_tracker.set_budget(body.get("limit", 1000.0))
+    body = await _body(request)
+    if not enrichment_credit_tracker.set_budget(body.get("limit", 1000.0)):
+        raise BadRequest("'limit' must be a number of 0 or more")
     return JSONResponse({"status": "ok", "budget_limit": enrichment_credit_tracker.budget_limit})
 
 
@@ -4706,7 +5219,7 @@ async def standardize_titles(session_id: str):
 @app.post("/api/hierarchy/company")
 async def add_hierarchy_company(request: Request):
     """Add a company to the hierarchy."""
-    body = await request.json()
+    body = await _body(request)
     result = company_hierarchy.add_company(
         company_id=body["company_id"],
         name=body["name"],
@@ -4720,7 +5233,7 @@ async def add_hierarchy_company(request: Request):
 @app.post("/api/hierarchy/relationship")
 async def set_hierarchy_relationship(request: Request):
     """Set parent-child relationship."""
-    body = await request.json()
+    body = await _body(request)
     result = company_hierarchy.set_parent(
         child_id=body["child_id"],
         parent_id=body["parent_id"],
@@ -4766,7 +5279,7 @@ async def filter_bounce_risk(session_id: str, request: Request):
     """Filter out high bounce-risk emails."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
-    body = await request.json()
+    body = await _body(request)
     df = sessions[session_id]["df_current"]
     df_filtered, report = filter_high_bounce_risk(df, body.get("threshold", 0.7))
     sessions[session_id]["df_current"] = df_filtered
@@ -4778,7 +5291,7 @@ async def filter_bounce_risk(session_id: str, request: Request):
 @app.post("/api/field-mapping/create")
 async def create_field_mapping(request: Request):
     """Create a field mapping configuration."""
-    body = await request.json()
+    body = await _body(request)
     result = field_mapper.create_mapping(
         mapping_id=body["mapping_id"],
         name=body["name"],
@@ -4795,7 +5308,7 @@ async def apply_field_mapping(session_id: str, request: Request):
     """Apply field mapping to session data."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
-    body = await request.json()
+    body = await _body(request)
     df = sessions[session_id]["df_current"]
     df_mapped, report = field_mapper.apply_mapping(
         df, mapping_id=body.get("mapping_id"), field_map=body.get("field_map")
@@ -4809,7 +5322,7 @@ async def apply_field_mapping(session_id: str, request: Request):
 @app.post("/api/sync-conflict/set-rule")
 async def set_sync_conflict_rule(request: Request):
     """Set conflict resolution rule for a field."""
-    body = await request.json()
+    body = await _body(request)
     result = sync_conflict_resolver.set_rule(body["field"], body["strategy"])
     return JSONResponse(result)
 
@@ -4817,7 +5330,7 @@ async def set_sync_conflict_rule(request: Request):
 @app.post("/api/sync-conflict/resolve")
 async def resolve_sync_conflict(request: Request):
     """Resolve conflicts between source and CRM record."""
-    body = await request.json()
+    body = await _body(request)
     result = sync_conflict_resolver.resolve_record(
         source_record=body["source_record"],
         crm_record=body["crm_record"],
@@ -4832,7 +5345,7 @@ async def resolve_sync_conflict(request: Request):
 @app.post("/api/visitor-tracking/track")
 async def track_visitor(request: Request):
     """Track a website visit."""
-    body = await request.json()
+    body = await _body(request)
     result = visitor_tracker.track_visit(
         ip=body.get("ip", "0.0.0.0"),
         page=body.get("page", "/"),
@@ -4846,7 +5359,7 @@ async def track_visitor(request: Request):
 @app.post("/api/visitor-tracking/target-account")
 async def add_target_account_tracking(request: Request):
     """Add a target account for alerts."""
-    body = await request.json()
+    body = await _body(request)
     result = visitor_tracker.add_target_account(body["company"])
     return JSONResponse(result)
 
@@ -4856,7 +5369,7 @@ async def add_target_account_tracking(request: Request):
 @app.post("/api/pipeline/opportunity")
 async def record_opportunity(request: Request):
     """Record a pipeline opportunity."""
-    body = await request.json()
+    body = await _body(request)
     result = pipeline_attributor.record_opportunity(
         opp_id=body["opp_id"],
         account=body["account"],
@@ -4872,7 +5385,7 @@ async def record_opportunity(request: Request):
 @app.post("/api/pipeline/opportunity/{opp_id}/stage")
 async def update_opp_stage(opp_id: str, request: Request):
     """Update opportunity stage."""
-    body = await request.json()
+    body = await _body(request)
     result = pipeline_attributor.update_stage(opp_id, body["stage"], body.get("amount"))
     return JSONResponse(result)
 
@@ -4880,7 +5393,7 @@ async def update_opp_stage(opp_id: str, request: Request):
 @app.post("/api/pipeline/multi-touch/{opp_id}")
 async def get_multi_touch(opp_id: str, request: Request):
     """Get multi-touch attribution for an opportunity."""
-    body = await request.json()
+    body = await _body(request)
     result = pipeline_attributor.get_multi_touch_attribution(opp_id, body.get("model", "linear"))
     return JSONResponse(_safe_json(result))
 
@@ -4890,7 +5403,7 @@ async def get_multi_touch(opp_id: str, request: Request):
 @app.post("/api/ai-research/company-brief")
 async def generate_company_brief(request: Request):
     """Generate AI research brief for a company."""
-    body = await request.json()
+    body = await _body(request)
     result = ai_research_agent.generate_company_brief(body)
     return JSONResponse(_safe_json(result))
 
@@ -4898,7 +5411,7 @@ async def generate_company_brief(request: Request):
 @app.post("/api/ai-research/contact-brief")
 async def generate_contact_brief(request: Request):
     """Generate AI research brief for a contact."""
-    body = await request.json()
+    body = await _body(request)
     result = ai_research_agent.generate_contact_brief(
         body.get("contact", body),
         body.get("company_data"),
@@ -4911,7 +5424,7 @@ async def generate_contact_brief(request: Request):
 @app.post("/api/ai-email/generate")
 async def generate_email(request: Request):
     """Generate a personalized sales email."""
-    body = await request.json()
+    body = await _body(request)
     result = ai_email_writer.generate_email(
         prospect_data=body.get("prospect", body),
         template_id=body.get("template", "cold_outreach"),
@@ -4924,7 +5437,7 @@ async def generate_email(request: Request):
 @app.post("/api/ai-email/sequence")
 async def generate_email_sequence(request: Request):
     """Generate a multi-step email sequence."""
-    body = await request.json()
+    body = await _body(request)
     result = ai_email_writer.generate_sequence(
         prospect_data=body.get("prospect", body),
         sender_name=body.get("sender_name", "Sales Rep"),
@@ -4938,7 +5451,7 @@ async def generate_email_sequence(request: Request):
 @app.post("/api/dnc/add")
 async def add_dnc_number(request: Request):
     """Add a phone number to DNC list."""
-    body = await request.json()
+    body = await _body(request)
     result = dnc_manager.add_number(
         phone=body["phone"],
         registry=body.get("registry", "internal"),
@@ -4950,7 +5463,7 @@ async def add_dnc_number(request: Request):
 @app.post("/api/dnc/check")
 async def check_dnc_number(request: Request):
     """Check if a number is on DNC list."""
-    body = await request.json()
+    body = await _body(request)
     result = dnc_manager.check_number(body["phone"])
     return JSONResponse(result)
 
@@ -4971,7 +5484,7 @@ async def scrub_dnc(session_id: str):
 @app.post("/api/compliance-audit/log-access")
 async def log_compliance_access(request: Request):
     """Log PII access event."""
-    body = await request.json()
+    body = await _body(request)
     result = compliance_audit.log_access(
         user=body.get("user", "system"),
         action=body.get("action", "read"),
@@ -4980,14 +5493,15 @@ async def log_compliance_access(request: Request):
         fields_accessed=body.get("fields_accessed"),
         purpose=body.get("purpose", ""),
         legal_basis=body.get("legal_basis", ""),
+        collected_at=body.get("collected_at"),
     )
-    return JSONResponse(result)
+    return JSONResponse(_safe_json(result))
 
 
 @app.post("/api/compliance-audit/log-processing")
 async def log_compliance_processing(request: Request):
     """Log data processing activity."""
-    body = await request.json()
+    body = await _body(request)
     result = compliance_audit.log_processing(
         user=body.get("user", "system"),
         processing_type=body.get("processing_type", "enrichment"),
@@ -5004,7 +5518,7 @@ async def log_compliance_processing(request: Request):
 @app.post("/api/distribution/add-rep")
 async def add_distribution_rep(request: Request):
     """Add a rep to weighted distribution."""
-    body = await request.json()
+    body = await _body(request)
     result = weighted_distributor.add_rep(
         rep_id=body["rep_id"],
         name=body["name"],
@@ -5019,7 +5533,7 @@ async def add_distribution_rep(request: Request):
 @app.post("/api/distribution/assign")
 async def assign_lead_weighted(request: Request):
     """Assign a lead using weighted distribution."""
-    body = await request.json()
+    body = await _body(request)
     result = weighted_distributor.assign_lead(
         lead_data=body.get("lead"),
         territory=body.get("territory"),
@@ -5039,7 +5553,7 @@ async def preview_distribution(count: int):
 @app.post("/api/named-routing/assign")
 async def assign_named_account(request: Request):
     """Assign a named account to a rep."""
-    body = await request.json()
+    body = await _body(request)
     result = named_account_router.assign_account(
         account_name=body["account_name"],
         rep_id=body["rep_id"],
@@ -5052,7 +5566,7 @@ async def assign_named_account(request: Request):
 @app.post("/api/named-routing/route")
 async def route_named_account(request: Request):
     """Route a lead based on named account matching."""
-    body = await request.json()
+    body = await _body(request)
     result = named_account_router.route_lead(body)
     return JSONResponse(_safe_json(result))
 
@@ -5062,7 +5576,7 @@ async def route_named_account(request: Request):
 @app.post("/api/signal-scoring/record")
 async def record_signal(request: Request):
     """Record a buying signal for an account."""
-    body = await request.json()
+    body = await _body(request)
     result = signal_scorer.record_signal(
         account=body["account"],
         signal_type=body["signal_type"],
@@ -5082,7 +5596,7 @@ async def score_account_signals(account: str):
 @app.post("/api/signal-scoring/bundle")
 async def create_signal_bundle(request: Request):
     """Create a signal bundle definition."""
-    body = await request.json()
+    body = await _body(request)
     result = signal_scorer.create_signal_bundle(
         bundle_id=body["bundle_id"],
         name=body["name"],
@@ -5098,7 +5612,7 @@ async def create_signal_bundle(request: Request):
 @app.post("/api/next-best-action/recommend")
 async def get_next_best_action(request: Request):
     """Get next best action recommendations."""
-    body = await request.json()
+    body = await _body(request)
     result = next_best_action_engine.recommend(body)
     return JSONResponse(_safe_json({"recommendations": result}))
 
@@ -5108,7 +5622,7 @@ async def get_next_best_action(request: Request):
 @app.post("/api/ab-test/create")
 async def create_ab_test(request: Request):
     """Create a new A/B test."""
-    body = await request.json()
+    body = await _body(request)
     result = ab_test_manager.create_test(
         test_id=body["test_id"],
         name=body["name"],
@@ -5130,7 +5644,7 @@ async def get_ab_variant(test_id: str, subject_id: str = None):
 @app.post("/api/ab-test/{test_id}/result")
 async def record_ab_result(test_id: str, request: Request):
     """Record a test result."""
-    body = await request.json()
+    body = await _body(request)
     result = ab_test_manager.record_result(
         test_id=test_id,
         variant_id=body["variant_id"],
@@ -5153,7 +5667,7 @@ async def analyze_icp_from_data(session_id: str, request: Request):
     """Analyze won records to define ICP."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
-    body = await request.json()
+    body = await _body(request)
     df = sessions[session_id]["df_current"]
     result = ai_icp.analyze_winners(df, body.get("outcome_col", "status"))
     return JSONResponse(_safe_json({"status": "ok", "analysis": result}))
@@ -5216,7 +5730,7 @@ async def classify_buyer_persona(session_id: str):
 @app.post("/api/buyer-persona/classify-single")
 async def classify_single_persona(request: Request):
     """Classify a single contact's persona."""
-    body = await request.json()
+    body = await _body(request)
     result = classify_persona(
         title=body.get("title", ""),
         department=body.get("department", ""),
@@ -5230,7 +5744,7 @@ async def classify_single_persona(request: Request):
 @app.post("/api/enrichment-history/record")
 async def record_enrichment(request: Request):
     """Record an enrichment operation."""
-    body = await request.json()
+    body = await _body(request)
     result = enrichment_history_tracker.record_enrichment(
         record_id=body["record_id"],
         provider=body["provider"],
@@ -5252,7 +5766,7 @@ async def get_enrichment_history(record_id: str):
 @app.post("/api/formatting-rules/add")
 async def add_formatting_rule(request: Request):
     """Add a formatting rule."""
-    body = await request.json()
+    body = await _body(request)
     result = formatting_rules_engine.add_rule(
         rule_id=body.get("rule_id", ""),
         name=body.get("name", ""),
@@ -5281,7 +5795,7 @@ async def apply_formatting_rules(session_id: str):
 @app.post("/api/ownership/assign")
 async def assign_owner(request: Request):
     """Assign ownership of a record."""
-    body = await request.json()
+    body = await _body(request)
     result = ownership_transfer_manager.assign_owner(
         record_id=body["record_id"],
         owner_id=body["owner_id"],
@@ -5293,7 +5807,7 @@ async def assign_owner(request: Request):
 @app.post("/api/ownership/bulk-transfer")
 async def bulk_transfer_ownership(request: Request):
     """Bulk transfer all records from one owner to another."""
-    body = await request.json()
+    body = await _body(request)
     result = ownership_transfer_manager.bulk_transfer(
         from_owner=body["from_owner"],
         to_owner=body["to_owner"],
@@ -5307,7 +5821,7 @@ async def round_robin_assign_ownership(session_id: str, request: Request):
     """Round-robin assign records to owners."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
-    body = await request.json()
+    body = await _body(request)
     df = sessions[session_id]["df_current"]
     df_result, stats = ownership_transfer_manager.round_robin_assign(
         df, owners=body["owners"],
@@ -5321,7 +5835,7 @@ async def round_robin_assign_ownership(session_id: str, request: Request):
 @app.post("/api/forms/verify")
 async def verify_form_submission(request: Request):
     """Verify a form submission in real-time."""
-    body = await request.json()
+    body = await _body(request)
     result = form_intelligence_engine.verify_submission(body.get("data", {}))
     return JSONResponse(_safe_json(result))
 
@@ -5329,7 +5843,7 @@ async def verify_form_submission(request: Request):
 @app.post("/api/forms/abandon")
 async def record_abandonment(request: Request):
     """Record form abandonment."""
-    body = await request.json()
+    body = await _body(request)
     result = form_intelligence_engine.capture_abandoned(
         partial_data=body.get("data", {}),
         form_id=body.get("form_id", "default"),
@@ -5341,7 +5855,7 @@ async def record_abandonment(request: Request):
 @app.post("/api/forms/shorten")
 async def shorten_form(request: Request):
     """Get form shortening suggestions based on known data."""
-    body = await request.json()
+    body = await _body(request)
     result = form_intelligence_engine.get_form_shortening_config(body.get("known_fields", {}))
     return JSONResponse(_safe_json(result))
 
@@ -5349,7 +5863,7 @@ async def shorten_form(request: Request):
 @app.post("/api/forms/score-lead")
 async def score_inbound_lead(request: Request):
     """Score an inbound lead from form submission."""
-    body = await request.json()
+    body = await _body(request)
     result = form_intelligence_engine.score_inbound_lead(body.get("submission", {}))
     return JSONResponse(_safe_json(result))
 
@@ -5359,7 +5873,7 @@ async def score_inbound_lead(request: Request):
 @app.post("/api/phone-intel/analyze")
 async def analyze_phone_endpoint(request: Request):
     """Analyze a single phone number."""
-    body = await request.json()
+    body = await _body(request)
     result = analyze_phone(body.get("phone", ""))
     return JSONResponse(_safe_json(result))
 
@@ -5380,7 +5894,7 @@ async def analyze_phones_in_session(session_id: str):
 @app.post("/api/bulk-verify/single")
 async def verify_single(request: Request):
     """Single email/phone verification."""
-    body = await request.json()
+    body = await _body(request)
     result = bulk_verifier.verify_single(
         email=body.get("email"),
         phone=body.get("phone"),
@@ -5391,7 +5905,7 @@ async def verify_single(request: Request):
 @app.post("/api/bulk-verify/batch")
 async def verify_batch(request: Request):
     """Batch verification."""
-    body = await request.json()
+    body = await _body(request)
     result = bulk_verifier.verify_batch(
         emails=body.get("emails"),
         phones=body.get("phones"),
@@ -5432,7 +5946,7 @@ async def generate_quality_rules(session_id: str):
 
 @app.post("/api/{session_id}/ai-quality/anomalies")
 async def detect_ai_anomalies(session_id: str):
-    """AI-powered anomaly detection."""
+    """Rule-based anomaly detection (outliers, null spikes, odd formats)."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
     df = sessions[session_id]["df_current"]
@@ -5445,7 +5959,7 @@ async def detect_ai_anomalies(session_id: str):
 @app.post("/api/deletion/submit")
 async def submit_deletion_request(request: Request):
     """Submit a right-to-deletion request."""
-    body = await request.json()
+    body = await _body(request)
     result = right_to_deletion_manager.submit_request(
         subject_id=body["subject_id"],
         email=body.get("email", ""),
@@ -5483,7 +5997,7 @@ async def get_deletion_request(request_id: str):
 @app.post("/api/models/add")
 async def add_model(request: Request):
     """Add a new model configuration."""
-    body = await request.json()
+    body = await _body(request)
     result = multi_model_manager.add_model(
         model_id=body["model_id"],
         name=body["name"],
@@ -5501,7 +6015,7 @@ async def add_model(request: Request):
 @app.post("/api/models/set-default")
 async def set_default_model(request: Request):
     """Set default model."""
-    body = await request.json()
+    body = await _body(request)
     result = multi_model_manager.set_default(body["model_id"])
     return JSONResponse(result)
 
@@ -5509,7 +6023,7 @@ async def set_default_model(request: Request):
 @app.post("/api/models/activate")
 async def activate_model(request: Request):
     """Activate a model."""
-    body = await request.json()
+    body = await _body(request)
     result = multi_model_manager.activate_model(body["model_id"])
     return JSONResponse(result)
 
@@ -5517,7 +6031,7 @@ async def activate_model(request: Request):
 @app.post("/api/models/deactivate")
 async def deactivate_model(request: Request):
     """Deactivate a model."""
-    body = await request.json()
+    body = await _body(request)
     result = multi_model_manager.deactivate_model(body["model_id"])
     return JSONResponse(result)
 
@@ -5525,7 +6039,7 @@ async def deactivate_model(request: Request):
 @app.post("/api/models/record-usage")
 async def record_model_usage(request: Request):
     """Record model usage."""
-    body = await request.json()
+    body = await _body(request)
     result = multi_model_manager.record_usage(
         model_id=body["model_id"],
         tokens=body.get("tokens", 0),
@@ -5547,7 +6061,7 @@ async def get_model(model_id: str):
 @app.post("/api/tech-changes/snapshot")
 async def record_tech_snapshot(request: Request):
     """Record a technology snapshot for a company."""
-    body = await request.json()
+    body = await _body(request)
     result = tech_change_detector.record_snapshot(
         company=body["company"],
         technologies=body["technologies"],
@@ -5559,7 +6073,7 @@ async def record_tech_snapshot(request: Request):
 @app.post("/api/tech-changes/watch")
 async def watch_technology(request: Request):
     """Add a technology to the watch list."""
-    body = await request.json()
+    body = await _body(request)
     result = tech_change_detector.watch_technology(body["technology"])
     return JSONResponse(_safe_json(result))
 
@@ -5582,7 +6096,7 @@ async def get_tech_adopters(technology: str):
 @app.post("/api/cross-device/record")
 async def record_device_identifier(request: Request):
     """Record a device/identifier sighting."""
-    body = await request.json()
+    body = await _body(request)
     result = cross_device_stitcher.record_identifier(
         identifier=body["identifier"],
         identifier_type=body["type"],
@@ -5594,7 +6108,7 @@ async def record_device_identifier(request: Request):
 @app.post("/api/cross-device/stitch")
 async def stitch_identifiers(request: Request):
     """Link two identifiers as the same person."""
-    body = await request.json()
+    body = await _body(request)
     result = cross_device_stitcher.stitch(
         identifier_a=body["identifier_a"],
         type_a=body["type_a"],
@@ -5609,7 +6123,7 @@ async def stitch_identifiers(request: Request):
 @app.post("/api/cross-device/resolve")
 async def resolve_identifier(request: Request):
     """Resolve an identifier to its full identity."""
-    body = await request.json()
+    body = await _body(request)
     result = cross_device_stitcher.resolve(
         identifier=body["identifier"],
         identifier_type=body["type"],
@@ -5622,7 +6136,7 @@ async def resolve_identifier(request: Request):
 @app.post("/api/hiring-signals/record")
 async def record_hiring_posting(request: Request):
     """Record a job posting for signal detection."""
-    body = await request.json()
+    body = await _body(request)
     result = hiring_signal_detector.record_posting(
         company=body["company"],
         title=body["title"],
@@ -5635,7 +6149,7 @@ async def record_hiring_posting(request: Request):
 @app.post("/api/hiring-signals/batch")
 async def record_hiring_batch(request: Request):
     """Record multiple job postings."""
-    body = await request.json()
+    body = await _body(request)
     result = hiring_signal_detector.record_batch(body["postings"])
     return JSONResponse(_safe_json(result))
 
@@ -5658,7 +6172,7 @@ async def get_hiring_signals():
 @app.post("/api/competitors/add")
 async def add_competitor(request: Request):
     """Add a competitive relationship."""
-    body = await request.json()
+    body = await _body(request)
     result = competitor_intel.add_competitor(
         company=body["company"],
         competitor=body["competitor"],
@@ -5670,7 +6184,7 @@ async def add_competitor(request: Request):
 @app.post("/api/competitors/signal")
 async def record_competitive_signal(request: Request):
     """Record a competitive signal."""
-    body = await request.json()
+    body = await _body(request)
     result = competitor_intel.record_signal(
         company=body["company"],
         signal_type=body["signal_type"],
@@ -5691,7 +6205,12 @@ async def get_competitive_landscape(company: str):
 async def find_displacement(competitor: str):
     """Find displacement opportunities."""
     result = competitor_intel.find_displacement_opportunities(competitor)
-    return JSONResponse(_safe_json({"target": competitor, "opportunities": result}))
+    payload = {"target": competitor, "opportunities": result}
+    if not result:
+        payload["note"] = ("No company is on record as using this product. Record one with POST "
+                           "/api/competitors/signal: signal_type 'uses_competitor' and data "
+                           "{'competitor': '<name>'}.")
+    return JSONResponse(_safe_json(payload))
 
 
 # --- CSV Enrichment Pipeline Endpoints ---
@@ -5701,7 +6220,7 @@ async def run_enrichment_pipeline(session_id: str, request: Request):
     """Run the enrichment pipeline on session data."""
     if session_id not in sessions:
         return JSONResponse({"error": "Session not found"}, status_code=404)
-    body = await request.json()
+    body = await _body(request)
     df = sessions[session_id]["df_current"]
     df_result, stats = csv_enrichment_pipeline.enrich_dataframe(df, body.get("steps"))
     sessions[session_id]["df_current"] = df_result
@@ -5713,7 +6232,7 @@ async def run_enrichment_pipeline(session_id: str, request: Request):
 @app.post("/api/org-chart/add-person")
 async def add_org_person(request: Request):
     """Add a person to the org chart."""
-    body = await request.json()
+    body = await _body(request)
     result = org_chart_manager.add_person(
         person_id=body["person_id"],
         name=body["name"],
@@ -5765,7 +6284,7 @@ async def get_reporting_chain(person_id: str):
 @app.post("/api/compliance-docs/privacy-policy")
 async def generate_privacy_policy(request: Request):
     """Generate privacy policy framework."""
-    body = await request.json()
+    body = await _body(request)
     result = compliance_doc_generator.generate_privacy_policy(
         company_name=body["company_name"],
         data_types=body.get("data_types"),
@@ -5777,7 +6296,7 @@ async def generate_privacy_policy(request: Request):
 @app.post("/api/compliance-docs/dpa")
 async def generate_dpa(request: Request):
     """Generate data processing agreement."""
-    body = await request.json()
+    body = await _body(request)
     result = compliance_doc_generator.generate_data_processing_agreement(
         controller=body["controller"],
         processor=body["processor"],
@@ -5793,18 +6312,22 @@ async def generate_security_controls(request: Request):
 
 
 def _get_config() -> dict:
-    """Load default config."""
-    import yaml
-    config_path = Path(__file__).parent.parent.parent.parent / "config" / "default.yaml"
-    if config_path.exists():
-        return yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    return {}
+    """Built-in defaults merged with config/default.yaml (or the file named by FORGE_CONFIG)."""
+    return load_config()
+
+
+# Fixed paths such as /api/webhook/enrich must be matched before /api/{session_id}/enrich.
+# Routes are matched in list order, so every route that starts with a session id goes last.
+app.router.routes.sort(key=lambda route: str(getattr(route, "path", "")).startswith("/api/{"))
 
 
 def start():
     """Entry point to start the web server."""
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "8000"))
+    print(f"Forge is starting. Open http://{'localhost' if host in ('127.0.0.1', '0.0.0.0') else host}:{port} in your browser.")
+    uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":
