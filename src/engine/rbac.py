@@ -1,8 +1,22 @@
-"""Role-Based Access Control (RBAC) — configurable permissions per user/role."""
+"""Role-Based Access Control (RBAC): roles, users and a permission check.
+
+This module keeps a registry of roles and users, answers "may this user do
+that" and logs every answer. It does not block anything by itself: code that
+wants an operation guarded has to call ``check_permission`` first.
+"""
 
 from __future__ import annotations
 
 from datetime import datetime
+
+
+def _as_list(value) -> list:
+    """A list of names from a list or a single name. A single text value is one name, not letters."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return list(value)
 
 
 class Permission:
@@ -24,7 +38,7 @@ class Role:
 
     def __init__(self, name: str, permissions: list[str], description: str = ""):
         self.name = name
-        self.permissions = permissions
+        self.permissions = _as_list(permissions)
         self.description = description
         self.created_at = datetime.now().isoformat()
 
@@ -47,7 +61,7 @@ class User:
         self.user_id = user_id
         self.name = name
         self.email = email
-        self.roles = roles or ["viewer"]
+        self.roles = _as_list(roles) or ["viewer"]
         self.created_at = datetime.now().isoformat()
         self.last_active: str | None = None
 

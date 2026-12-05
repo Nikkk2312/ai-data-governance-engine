@@ -1,8 +1,9 @@
-"""Sandbox testing — preview operations before committing to production data."""
+"""Sandbox testing: preview operations on a copy before committing them to the live data."""
 
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime
 
 import pandas as pd
@@ -19,24 +20,40 @@ class Sandbox:
         self.created_at = datetime.now().isoformat()
 
     def apply_operation(self, operation: str, func, *args, **kwargs) -> dict:
-        """Apply an operation in the sandbox and track changes."""
+        """Apply an operation in the sandbox and track changes.
+
+        ``func`` gets a copy of the sandbox data and returns a DataFrame, or a
+        tuple whose first item is one. When it raises, or returns anything
+        else, the sandbox keeps the data it had and the result says why.
+        """
         before_count = len(self.current)
         before_cols = list(self.current.columns)
 
         try:
-            result = func(self.current, *args, **kwargs)
-            if isinstance(result, tuple):
-                self.current = result[0]
-                extra = result[1] if len(result) > 1 else None
-            else:
-                self.current = result
-                extra = None
+            # A copy, so an operation that fails half way cannot leave partial changes behind
+            result = func(self.current.copy(), *args, **kwargs)
         except Exception as e:
             return {
                 "operation": operation,
                 "status": "error",
                 "error": str(e),
             }
+
+        if isinstance(result, tuple):
+            frame = result[0] if len(result) > 0 else None
+            extra = result[1] if len(result) > 1 else None
+        else:
+            frame = result
+            extra = None
+
+        if not isinstance(frame, pd.DataFrame):
+            return {
+                "operation": operation,
+                "status": "error",
+                "error": f"The operation returned {type(frame).__name__}, not a DataFrame. The sandbox is unchanged.",
+            }
+
+        self.current = frame
 
         after_count = len(self.current)
         after_cols = list(self.current.columns)
@@ -81,7 +98,7 @@ class Sandbox:
         return json.loads(self.current.head(n).to_json(orient="records", default_handler=str))
 
     def commit(self) -> pd.DataFrame:
-        """Commit sandbox changes — return the modified DataFrame."""
+        """Commit sandbox changes: return the modified DataFrame."""
         return self.current.copy()
 
     def rollback(self):
@@ -107,8 +124,7 @@ class SandboxManager:
 
     def create(self, df: pd.DataFrame, name: str = None) -> str:
         """Create a new sandbox from a DataFrame. Returns sandbox ID."""
-        import hashlib
-        sandbox_id = hashlib.md5(f"{name}-{datetime.now().isoformat()}".encode()).hexdigest()[:8]
+        sandbox_id = uuid.uuid4().hex[:12]
         self.sandboxes[sandbox_id] = Sandbox(df, name or sandbox_id)
         return sandbox_id
 

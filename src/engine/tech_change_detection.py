@@ -1,9 +1,21 @@
-"""Technology change detection — track when companies adopt or drop technologies."""
+"""Technology change detection: compare the technology lists recorded for a company over time.
+
+A caller records a list of technologies for a company. Each new list is
+compared with the one before it, and the difference is logged as "adopted" or
+"dropped". Nothing here scans a website or looks a company up.
+"""
 
 from __future__ import annotations
 
 from datetime import datetime
 from collections import defaultdict
+
+
+def _tech_name(value) -> str:
+    """A technology name as a comparison key: lower case text, "" for a missing value."""
+    if value is None or (isinstance(value, float) and value != value):
+        return ""
+    return str(value).strip().lower()
 
 
 class TechChangeDetector:
@@ -17,9 +29,11 @@ class TechChangeDetector:
     def record_snapshot(self, company: str, technologies: list[str],
                         source: str = "scan") -> dict:
         """Record a point-in-time technology snapshot for a company."""
+        if isinstance(technologies, str):
+            technologies = technologies.split(",")
         snapshot = {
             "company": company,
-            "technologies": sorted(set(t.lower() for t in technologies)),
+            "technologies": sorted({_tech_name(t) for t in technologies or []} - {""}),
             "source": source,
             "timestamp": datetime.now().isoformat(),
         }
@@ -32,8 +46,9 @@ class TechChangeDetector:
             prev_set = set(last["technologies"])
             curr_set = set(snapshot["technologies"])
 
-            added = curr_set - prev_set
-            removed = prev_set - curr_set
+            # Sorted, so the change log has the same order on every run
+            added = sorted(curr_set - prev_set)
+            removed = sorted(prev_set - curr_set)
 
             for tech in added:
                 change = {
@@ -68,12 +83,14 @@ class TechChangeDetector:
 
     def watch_technology(self, technology: str) -> dict:
         """Add a technology to the watch list for alerts."""
-        self.watched_technologies.add(technology.lower())
+        name = _tech_name(technology)
+        if name:
+            self.watched_technologies.add(name)
         return {"watched": sorted(self.watched_technologies)}
 
     def unwatch_technology(self, technology: str) -> dict:
         """Remove a technology from the watch list."""
-        self.watched_technologies.discard(technology.lower())
+        self.watched_technologies.discard(_tech_name(technology))
         return {"watched": sorted(self.watched_technologies)}
 
     def get_company_history(self, company: str) -> list[dict]:
@@ -92,13 +109,13 @@ class TechChangeDetector:
 
     def get_adopters(self, technology: str) -> list[dict]:
         """Get companies that recently adopted a specific technology."""
-        tech = technology.lower()
+        tech = _tech_name(technology)
         return [c for c in self.changes
                 if c["technology"] == tech and c["change_type"] == "adopted"]
 
     def get_churners(self, technology: str) -> list[dict]:
         """Get companies that recently dropped a specific technology."""
-        tech = technology.lower()
+        tech = _tech_name(technology)
         return [c for c in self.changes
                 if c["technology"] == tech and c["change_type"] == "dropped"]
 

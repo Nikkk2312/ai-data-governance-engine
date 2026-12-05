@@ -1,11 +1,42 @@
-"""Configurable match thresholds per field — fine-grained dedup control."""
+"""Configurable match thresholds per field: fine-grained dedup control."""
 
 from __future__ import annotations
 
+import warnings
 from datetime import datetime
 
 import pandas as pd
 from rapidfuzz import fuzz
+
+from engine.columns import is_derived, is_filled, text
+
+# Every row is compared with every other row, so the work grows with the
+# square of the row count. Runs are limited to this many rows unless the
+# caller asks for more. A run that leaves rows out says so.
+DEFAULT_MAX_ROWS = 500
+
+# Record keys tried, in order, for the common field names.
+_FIELD_KEYS = {
+    "email": ("email", "email_normalized", "email_address", "work_email", "business_email"),
+    "company": ("company", "company_name", "organization", "organisation", "account", "account_name"),
+    "phone": ("phone", "phone_e164", "phone_number", "mobile", "telephone"),
+    "title": ("title", "job_title", "jobtitle", "position"),
+}
+_FULL_NAME_KEYS = ("name", "full_name", "fullname", "contact_name")
+_FIRST_NAME_KEYS = ("first_name", "firstname", "first", "given_name")
+_LAST_NAME_KEYS = ("last_name", "lastname", "last", "surname", "family_name")
+
+
+def _index_label(idx):
+    """An index label for a report: whole numbers stay numbers, anything else is kept as text."""
+    if isinstance(idx, bool):
+        return str(idx)
+    try:
+        if float(idx) == int(idx):
+            return int(idx)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return str(idx)
 
 
 class FieldMatchConfig:
@@ -90,6 +121,7 @@ class MatchProfile:
         self.field_configs: list[FieldMatchConfig] = []
         self.overall_threshold: float = 70.0
         self.created_at = datetime.now().isoformat()
+        self.last_run: dict = {}
 
     def add_field(self, field: str, match_type: str = "fuzzy",
                   threshold: float = 80, weight: float = 1.0, required: bool = False):
@@ -97,10 +129,18 @@ class MatchProfile:
         self.field_configs.append(FieldMatchConfig(field, match_type, threshold, weight, required))
 
     def compare_records(self, record_a: dict, record_b: dict) -> dict:
-        """Compare two records using all field configurations."""
+        """Compare two records using all field configurations.
+
+        Two records match when the weighted score reaches the overall
+        threshold, every required field passes, and the fields that pass their
+        own threshold carry at least half of the compared weight. The last
+        rule stops one shared field (two colleagues at the same company) from
+        outvoting a name that clearly differs.
+        """
         field_scores = {}
         total_weight = 0
         weighted_score = 0
+        passing_weight = 0
         required_pass = True
 
         for config in self.field_configs:
@@ -109,6 +149,8 @@ class MatchProfile:
 
             if not val_a or not val_b:
                 field_scores[config.field] = {"score": 0, "skipped": True}
+                if config.required:
+                    required_pass = False  # a required field that is missing cannot pass
                 continue
 
             score = config.compare(val_a, val_b)
@@ -121,51 +163,106 @@ class MatchProfile:
 
             weighted_score += score * config.weight
             total_weight += config.weight
+            if score >= config.threshold:
+                passing_weight += config.weight
 
             if config.required and score < config.threshold:
                 required_pass = False
 
         overall_score = weighted_score / total_weight if total_weight > 0 else 0
-        is_match = overall_score >= self.overall_threshold and required_pass
+        passing_share = passing_weight / total_weight if total_weight > 0 else 0
+        is_match = bool(
+            total_weight > 0
+            and overall_score >= self.overall_threshold
+            and required_pass
+            and passing_share >= 0.5
+        )
 
         return {
             "overall_score": round(overall_score, 1),
             "is_match": is_match,
             "required_fields_pass": required_pass,
             "field_scores": field_scores,
+            "passing_weight_share": round(passing_share, 3),
         }
 
-    def find_matches(self, df: pd.DataFrame) -> list[dict]:
-        """Find all matching pairs in a DataFrame."""
+    def find_matches(self, df: pd.DataFrame, max_rows: int | None = DEFAULT_MAX_ROWS) -> list[dict]:
+        """Find all matching pairs in a DataFrame.
+
+        Only the first ``max_rows`` rows are compared (pass None for all rows).
+        When rows are left out a warning is raised, and ``self.last_run`` says
+        how many rows were compared out of how many.
+        """
         matches = []
         n = len(df)
+        limit = n if max_rows is None else min(n, max(int(max_rows), 0))
 
-        for i in range(min(n, 500)):  # Cap at 500 for performance
-            for j in range(i + 1, min(n, 500)):
-                record_a = df.iloc[i].to_dict()
-                record_b = df.iloc[j].to_dict()
+        self.last_run = {
+            "rows_total": n,
+            "rows_compared": limit,
+            "truncated": limit < n,
+        }
+        if limit < n:
+            self.last_run["note"] = (
+                f"Only the first {limit} of {n} rows were compared. "
+                "Rows after that were not checked for matches."
+            )
+            warnings.warn(self.last_run["note"], UserWarning, stacklevel=2)
 
-                result = self.compare_records(record_a, record_b)
+        records = [df.iloc[i].to_dict() for i in range(limit)]
+        for i in range(limit):
+            for j in range(i + 1, limit):
+                result = self.compare_records(records[i], records[j])
                 if result["is_match"]:
                     matches.append({
-                        "index_a": int(df.index[i]),
-                        "index_b": int(df.index[j]),
+                        "index_a": _index_label(df.index[i]),
+                        "index_b": _index_label(df.index[j]),
                         "overall_score": result["overall_score"],
                         "field_scores": result["field_scores"],
                     })
 
         matches.sort(key=lambda x: -x["overall_score"])
+        self.last_run["matches_found"] = len(matches)
         return matches
 
     def _get_field(self, record: dict, field: str) -> str | None:
-        """Get field value, trying exact and partial matches."""
+        """Get a field value from a record.
+
+        "name" means the person's whole name: a full-name key when there is
+        one, otherwise first name plus last name. It is never just the first
+        name, so two people who share a first name do not match on it.
+        """
+        def value_of(key) -> str | None:
+            return text(record[key]) or None
+
         if field in record:
-            val = record[field]
-            return str(val).strip() if pd.notna(val) and str(val).strip() else None
+            return value_of(field)
+
+        lowered = {str(k).lower(): k for k in record}
+        wanted = str(field).lower()
+        if wanted in lowered:
+            return value_of(lowered[wanted])
+
+        if wanted == "name":
+            for key in _FULL_NAME_KEYS:
+                if key in lowered and is_filled(record[lowered[key]]):
+                    return value_of(lowered[key])
+            first = next((text(record[lowered[k]]) for k in _FIRST_NAME_KEYS if k in lowered), "")
+            last = next((text(record[lowered[k]]) for k in _LAST_NAME_KEYS if k in lowered), "")
+            if first and last:
+                return f"{first} {last}"
+            # Half a name is not enough to compare people on
+            return None
+
+        for key in _FIELD_KEYS.get(wanted, ()):
+            if key in lowered and is_filled(record[lowered[key]]):
+                return value_of(lowered[key])
+
+        # Last resort: a source column that has the field as a whole word ("work_phone")
         for key in record:
-            if field in key.lower():
-                val = record[key]
-                return str(val).strip() if pd.notna(val) and str(val).strip() else None
+            words = str(key).lower().replace("-", "_").replace(" ", "_").split("_")
+            if wanted in words and not is_derived(key):
+                return value_of(key)
         return None
 
     def to_dict(self) -> dict:
@@ -183,12 +280,13 @@ class MatchConfigManager:
 
     def __init__(self):
         self.profiles: dict[str, MatchProfile] = {}
+        self.last_run_info: dict = {}
         self._load_defaults()
 
     def _load_defaults(self):
         """Load default match profiles."""
         # Strict profile (for high-confidence dedup)
-        p = MatchProfile("strict", "High-confidence matching — fewer false positives")
+        p = MatchProfile("strict", "High-confidence matching: fewer false positives")
         p.add_field("email", "exact", 100, 3.0, required=True)
         p.overall_threshold = 90
         self.profiles["strict"] = p
@@ -203,7 +301,7 @@ class MatchConfigManager:
         self.profiles["standard"] = p
 
         # Loose profile (catch more potential duplicates)
-        p = MatchProfile("loose", "Aggressive matching — more candidates for review")
+        p = MatchProfile("loose", "Aggressive matching: more candidates for review")
         p.add_field("email", "domain", 100, 1.0)
         p.add_field("name", "fuzzy", 70, 2.0)
         p.add_field("company", "token_set", 70, 1.0)
@@ -228,12 +326,20 @@ class MatchConfigManager:
         self.profiles[name] = p
         return p
 
-    def run_profile(self, df: pd.DataFrame, profile_name: str = "standard") -> list[dict]:
-        """Run a match profile against a DataFrame."""
+    def run_profile(self, df: pd.DataFrame, profile_name: str = "standard",
+                    max_rows: int | None = DEFAULT_MAX_ROWS) -> list[dict]:
+        """Run a match profile against a DataFrame.
+
+        See ``MatchProfile.find_matches`` for the row limit. ``last_run_info``
+        tells whether the last run left rows out.
+        """
         profile = self.profiles.get(profile_name)
         if not profile:
+            self.last_run_info = {"error": f"Unknown profile: {profile_name}"}
             return []
-        return profile.find_matches(df)
+        matches = profile.find_matches(df, max_rows=max_rows)
+        self.last_run_info = dict(profile.last_run, profile=profile_name)
+        return matches
 
     def list_profiles(self) -> list[dict]:
         return [p.to_dict() for p in self.profiles.values()]

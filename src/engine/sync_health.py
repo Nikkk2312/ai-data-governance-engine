@@ -1,4 +1,8 @@
-"""Sync health dashboard — monitor data sync status, errors, and freshness."""
+"""Sync health dashboard: status, error counts and freshness of the sync events a caller reports.
+
+Nothing here talks to a CRM or any other system. A caller reports each sync
+with ``record_sync`` and the dashboard is built from those reports.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +10,19 @@ from datetime import datetime
 from collections import deque
 
 import pandas as pd
+
+
+def _count(value) -> int:
+    """A reported count as a whole number. Missing, non-numeric or negative values count as 0."""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if number != number or number < 0:
+        return 0
+    return int(number)
 
 
 class SyncEvent:
@@ -46,6 +63,8 @@ class SyncHealthMonitor:
                     status: str = "success", errors: int = 0,
                     duration_ms: int = None) -> SyncEvent:
         """Record a sync event."""
+        records = _count(records)
+        errors = _count(errors)
         event = SyncEvent(source, direction, records, status, errors)
         event.duration_ms = duration_ms
         self.events.append(event)

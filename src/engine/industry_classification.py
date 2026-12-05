@@ -1,10 +1,22 @@
-"""SIC/NAICS industry code classification from company data."""
+"""SIC/NAICS industry code classification from company data.
+
+A keyword table maps an industry label to a 4-digit NAICS industry group and a
+SIC code. Keywords match whole words only, so "Airlines" is not read as "AI".
+The NAICS codes follow the 2022 edition, where software publishers moved to
+5132, general merchandise retail to 4552, telecom carriers to 5171, and online
+retail lost its own code (it is now coded by the goods sold).
+"""
 
 from __future__ import annotations
 
 import re
 
 import pandas as pd
+
+from engine.columns import is_filled
+from engine.columns import text as _text
+
+NAICS_EDITION = "2022"
 
 
 # SIC code mappings (top-level)
@@ -45,18 +57,22 @@ NAICS_SECTORS = {
     "92": "Public Administration",
 }
 
-# Industry keyword to NAICS/SIC mapping
+ONLINE_RETAIL_NOTE = (
+    "NAICS 2022 has no single code for online retail. It is coded by the goods sold, so no code is given."
+)
+
+# Industry keyword to NAICS/SIC mapping (NAICS 2022 industry groups)
 INDUSTRY_KEYWORDS = {
-    "software": {"naics": "5112", "sic": "7372", "name": "Software Publishers"},
-    "saas": {"naics": "5112", "sic": "7372", "name": "Software as a Service"},
+    "software": {"naics": "5132", "sic": "7372", "name": "Software Publishers"},
+    "saas": {"naics": "5132", "sic": "7372", "name": "Software as a Service"},
     "cloud": {"naics": "5182", "sic": "7374", "name": "Cloud Computing"},
     "fintech": {"naics": "5222", "sic": "6159", "name": "Financial Technology"},
     "healthcare": {"naics": "6211", "sic": "8011", "name": "Healthcare Services"},
     "biotech": {"naics": "5417", "sic": "2836", "name": "Biotechnology"},
     "manufacturing": {"naics": "3399", "sic": "3999", "name": "Manufacturing"},
-    "retail": {"naics": "4529", "sic": "5999", "name": "Retail"},
-    "ecommerce": {"naics": "4541", "sic": "5961", "name": "Electronic Commerce"},
-    "e-commerce": {"naics": "4541", "sic": "5961", "name": "Electronic Commerce"},
+    "retail": {"naics": "4552", "sic": "5999", "name": "Retail"},
+    "ecommerce": {"naics": "", "sic": "5961", "name": "Electronic Commerce", "naics_note": ONLINE_RETAIL_NOTE},
+    "e-commerce": {"naics": "", "sic": "5961", "name": "Electronic Commerce", "naics_note": ONLINE_RETAIL_NOTE},
     "education": {"naics": "6111", "sic": "8211", "name": "Education"},
     "edtech": {"naics": "6111", "sic": "8243", "name": "Educational Technology"},
     "real estate": {"naics": "5312", "sic": "6512", "name": "Real Estate"},
@@ -73,7 +89,7 @@ INDUSTRY_KEYWORDS = {
     "construction": {"naics": "2362", "sic": "1542", "name": "Construction"},
     "energy": {"naics": "2211", "sic": "4911", "name": "Energy"},
     "cleantech": {"naics": "2211", "sic": "4911", "name": "Clean Technology"},
-    "telecom": {"naics": "5173", "sic": "4813", "name": "Telecommunications"},
+    "telecom": {"naics": "5171", "sic": "4813", "name": "Telecommunications"},
     "cybersecurity": {"naics": "5415", "sic": "7382", "name": "Cybersecurity"},
     "security": {"naics": "5415", "sic": "7382", "name": "Security Services"},
     "food": {"naics": "3111", "sic": "2099", "name": "Food Products"},
@@ -82,7 +98,7 @@ INDUSTRY_KEYWORDS = {
     "aerospace": {"naics": "3364", "sic": "3721", "name": "Aerospace"},
     "pharma": {"naics": "3254", "sic": "2834", "name": "Pharmaceuticals"},
     "hospitality": {"naics": "7211", "sic": "7011", "name": "Hospitality"},
-    "gaming": {"naics": "5112", "sic": "7993", "name": "Gaming"},
+    "gaming": {"naics": "5132", "sic": "7993", "name": "Gaming"},
     "ai": {"naics": "5415", "sic": "7372", "name": "Artificial Intelligence"},
     "machine learning": {"naics": "5415", "sic": "7372", "name": "Machine Learning"},
     "data": {"naics": "5182", "sic": "7374", "name": "Data Services"},
@@ -96,25 +112,40 @@ INDUSTRY_KEYWORDS = {
 }
 
 
+def _keyword_pattern(keyword: str) -> re.Pattern:
+    """A whole-word pattern for a keyword.
+
+    The keyword has to start at a word boundary. Keywords of four letters or
+    more may run on into a longer word ("bank" in "banking", "telecom" in
+    "telecommunications"). Shorter ones ("ai", "iot") must stand alone, which
+    keeps "ai" out of "airlines" and "training".
+    """
+    tail = r"[a-z]*" if len(keyword) >= 4 else ""
+    return re.compile(r"(?<![a-z0-9])" + re.escape(keyword) + tail + r"(?![a-z0-9])")
+
+
+_KEYWORD_PATTERNS = {keyword: _keyword_pattern(keyword) for keyword in INDUSTRY_KEYWORDS}
+
+
 def classify_industry(text: str) -> dict:
-    """Classify industry from free-text description."""
-    if not text:
+    """Classify industry from a free-text label.
+
+    The first keyword in the table that appears as a whole word decides, with
+    confidence 0.85 (a fixed value for a keyword hit, not a measured accuracy).
+    A label with no keyword keeps its own name at confidence 0.3.
+    """
+    lower = _text(text).lower() if is_filled(text) else ""
+    if not lower:
         return {"naics": "", "sic": "", "name": "Unknown", "confidence": 0.0}
 
-    lower = text.lower().strip()
-
-    # Direct keyword match
     for keyword, codes in INDUSTRY_KEYWORDS.items():
-        if keyword in lower:
+        if _KEYWORD_PATTERNS[keyword].search(lower):
             return {**codes, "confidence": 0.85, "matched_keyword": keyword}
 
-    # Partial match
-    for keyword, codes in INDUSTRY_KEYWORDS.items():
-        words = keyword.split()
-        if any(w in lower.split() for w in words):
-            return {**codes, "confidence": 0.6, "matched_keyword": keyword}
-
     return {"naics": "", "sic": "", "name": lower.title(), "confidence": 0.3}
+
+
+_OUTPUT_COLUMNS = ("naics_code", "sic_code", "industry_standardized", "industry_confidence")
 
 
 def classify_industries_in_df(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
@@ -123,19 +154,21 @@ def classify_industries_in_df(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
 
     industry_col = None
     for col in df.columns:
-        if any(x in col.lower() for x in ["industry", "sector", "vertical"]):
+        if col in _OUTPUT_COLUMNS or isinstance(df[col], pd.DataFrame):
+            continue
+        if any(x in str(col).lower() for x in ["industry", "sector", "vertical"]):
             industry_col = col
             break
 
-    if not industry_col:
+    if industry_col is None:
         return df, {"error": "No industry column found"}
 
-    results = df[industry_col].apply(lambda x: classify_industry(str(x)) if pd.notna(x) else classify_industry(""))
+    results = [classify_industry(value) for value in df[industry_col].tolist()]
 
-    df["naics_code"] = results.apply(lambda x: x.get("naics", ""))
-    df["sic_code"] = results.apply(lambda x: x.get("sic", ""))
-    df["industry_standardized"] = results.apply(lambda x: x.get("name", ""))
-    df["industry_confidence"] = results.apply(lambda x: x.get("confidence", 0))
+    df["naics_code"] = pd.Series([r.get("naics", "") for r in results], index=df.index, dtype=object)
+    df["sic_code"] = pd.Series([r.get("sic", "") for r in results], index=df.index, dtype=object)
+    df["industry_standardized"] = pd.Series([r.get("name", "") for r in results], index=df.index, dtype=object)
+    df["industry_confidence"] = pd.Series([r.get("confidence", 0) for r in results], index=df.index, dtype=float)
 
     classified = sum(1 for r in results if r.get("confidence", 0) > 0.5)
 
@@ -149,6 +182,7 @@ def classify_industries_in_df(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
 
 def get_naics_sector(code: str) -> str:
     """Get NAICS sector name from code."""
-    if not code or len(code) < 2:
+    code = _text(code) if is_filled(code) else ""
+    if len(code) < 2:
         return "Unknown"
     return NAICS_SECTORS.get(code[:2], "Unknown")

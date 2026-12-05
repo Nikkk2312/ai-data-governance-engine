@@ -1,9 +1,17 @@
-"""Scheduled recurring enrichment — cron-like configuration for automated data refresh."""
+"""Recurring refresh schedules: stored configuration and due-time bookkeeping.
+
+A schedule records a name, an interval and the stages to run, and works out
+when it is next due. Nothing here runs a schedule: there is no timer, loop or
+worker. A caller asks ``get_due_schedules``, runs the stages itself and calls
+``mark_completed``.
+"""
 
 from __future__ import annotations
 
-import hashlib
+import uuid
 from datetime import datetime, timedelta
+
+NOT_EXECUTED_NOTE = "Schedules are stored and their due times are tracked. Nothing in this module runs them."
 
 
 class ScheduleConfig:
@@ -19,10 +27,12 @@ class ScheduleConfig:
 
     def __init__(self, name: str, interval: str = "daily", stages: list[str] = None,
                  enabled: bool = True):
-        self.id = hashlib.md5(f"{name}-{datetime.now().isoformat()}".encode()).hexdigest()[:10]
+        self.id = uuid.uuid4().hex[:12]
         self.name = name
         self.interval = interval
-        self.stages = stages or ["normalize", "validate", "enrich", "score"]
+        if isinstance(stages, str):
+            stages = [stages]
+        self.stages = list(stages) if stages else ["normalize", "validate", "enrich", "score"]
         self.enabled = enabled
         self.created_at = datetime.now().isoformat()
         self.last_run: str | None = None
@@ -34,8 +44,12 @@ class ScheduleConfig:
     def _compute_next_run(self):
         """Compute the next scheduled run time."""
         base = datetime.fromisoformat(self.last_run) if self.last_run else datetime.now()
-        delta = self.INTERVALS.get(self.interval, timedelta(days=1))
+        delta = self.INTERVALS[self.interval_used()]
         self.next_run = (base + delta).isoformat()
+
+    def interval_used(self) -> str:
+        """The interval the due time is computed with: an unknown interval name falls back to daily."""
+        return self.interval if isinstance(self.interval, str) and self.interval in self.INTERVALS else "daily"
 
     def should_run(self) -> bool:
         """Check if schedule should trigger now."""
@@ -53,10 +67,16 @@ class ScheduleConfig:
         self._compute_next_run()
 
     def to_dict(self) -> dict:
+        used = self.interval_used()
         return {
             "id": self.id,
             "name": self.name,
             "interval": self.interval,
+            "interval_used": used,
+            "interval_note": (
+                "" if used == self.interval
+                else f"Unknown interval '{self.interval}'. Options: {', '.join(self.INTERVALS)}. Using daily."
+            ),
             "stages": self.stages,
             "enabled": self.enabled,
             "created_at": self.created_at,
@@ -115,4 +135,6 @@ class SchedulerManager:
             "disabled": sum(1 for s in self.schedules.values() if not s.enabled),
             "total_runs": sum(s.run_count for s in self.schedules.values()),
             "due_now": len(self.get_due_schedules()),
+            "runs_automatically": False,
+            "note": NOT_EXECUTED_NOTE,
         }

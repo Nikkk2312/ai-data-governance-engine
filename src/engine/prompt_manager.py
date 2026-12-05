@@ -1,4 +1,9 @@
-"""Prompt management — centralized prompt editing, versioning, and A/B testing."""
+"""Prompt management: named prompt templates with versions and placeholder rendering.
+
+This module stores templates, keeps every version, fills in {placeholders} and
+counts how often a version was rendered. It does not send a prompt to any
+model and it does not compare versions against each other.
+"""
 
 from __future__ import annotations
 
@@ -19,11 +24,13 @@ class PromptVersion:
 
     def render(self, context: dict) -> str:
         """Render the prompt with given context variables."""
+        context = context if isinstance(context, dict) else {}
         result = self.template
         for var in self.variables:
             placeholder = f"{{{var}}}"
-            value = str(context.get(var, ""))
-            result = result.replace(placeholder, value)
+            value = context.get(var)
+            # A missing value leaves an empty gap, never the text "None"
+            result = result.replace(placeholder, "" if value is None else str(value))
         self.usage_count += 1
         return result
 
@@ -96,7 +103,7 @@ class Prompt:
 
 
 class PromptManager:
-    """Centralized prompt management with versioning and A/B testing."""
+    """Central store of prompt templates with versioning."""
 
     def __init__(self):
         self.prompts: dict[str, Prompt] = {}
@@ -171,7 +178,19 @@ class PromptManager:
 
     def create_prompt(self, name: str, description: str = "",
                       category: str = "general") -> Prompt:
-        """Create a new managed prompt."""
+        """Create a new managed prompt.
+
+        A name that already exists returns the stored prompt with its versions
+        kept, so a template added next becomes a new version of it. The
+        description and category are updated when new ones are given.
+        """
+        existing = self.prompts.get(name)
+        if existing is not None:
+            if description:
+                existing.description = description
+            if category and category != "general":
+                existing.category = category
+            return existing
         prompt = Prompt(name, description, category)
         self.prompts[name] = prompt
         return prompt

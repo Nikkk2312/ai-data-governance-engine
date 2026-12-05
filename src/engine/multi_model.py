@@ -1,4 +1,8 @@
-"""Multi-model support — manage and switch between AI model providers."""
+"""Multi-model registry: a list of model configurations and usage counts.
+
+This module stores which models are configured, which one is the default and
+the usage numbers a caller reports. Nothing here calls a model or an endpoint.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,7 @@ from collections import defaultdict
 
 
 class MultiModelManager:
-    """Manages multiple AI model configurations for flexible LLM usage."""
+    """Keeps a registry of model configurations and the usage reported for them."""
 
     def __init__(self):
         self.models: dict[str, dict] = {}

@@ -1,9 +1,43 @@
-"""Pipeline attribution — track which scores and signals drove pipeline."""
+"""Pipeline attribution: track which scores and signals were present on pipeline.
+
+Totals are rebuilt from the stored opportunities each time something changes,
+so recording the same opportunity again, or marking it won twice, never counts
+it twice.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import defaultdict
+
+from engine.columns import is_filled, text
+
+# For the "time_decay" model: a touch this many days older than the latest one gets half its weight
+DEFAULT_HALF_LIFE_DAYS = 7.0
+
+
+def _amount(value) -> float:
+    """An amount as a number. Missing or unreadable amounts count as 0."""
+    if isinstance(value, bool) or not is_filled(value):
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.0 if number != number else number
+
+
+def _parse_time(value) -> datetime | None:
+    """A timestamp as UTC without tzinfo, or None when it cannot be read."""
+    if not is_filled(value):
+        return None
+    try:
+        stamp = datetime.fromisoformat(text(value).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    if stamp.tzinfo is not None:
+        stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+    return stamp
 
 
 class PipelineAttributor:
@@ -12,52 +46,65 @@ class PipelineAttributor:
     def __init__(self):
         self.opportunities: dict[str, dict] = {}
         self.touchpoints: dict[str, list[dict]] = defaultdict(list)  # opp_id -> touchpoints
-        self.model_attribution: dict[str, dict] = defaultdict(
-            lambda: {"pipeline": 0.0, "deals": 0, "won": 0, "revenue": 0.0}
-        )
-        self.signal_attribution: dict[str, dict] = defaultdict(
-            lambda: {"pipeline": 0.0, "deals": 0, "influenced": 0}
-        )
+        self.model_attribution: dict[str, dict] = {}
+        self.signal_attribution: dict[str, dict] = {}
+        self._rebuild()
+
+    def _rebuild(self):
+        """Recompute the model and signal totals from the opportunities on record."""
+        models = defaultdict(lambda: {"pipeline": 0.0, "deals": 0, "won": 0, "revenue": 0.0})
+        signals = defaultdict(lambda: {"pipeline": 0.0, "deals": 0, "influenced": 0})
+        for opp in self.opportunities.values():
+            amount = _amount(opp.get("amount"))
+            won = opp.get("stage") == "won"
+            for model in opp.get("scores_at_creation") or {}:
+                models[model]["pipeline"] += amount
+                models[model]["deals"] += 1
+                if won:
+                    models[model]["won"] += 1
+                    models[model]["revenue"] += amount
+            for signal in dict.fromkeys(opp.get("signals_at_creation") or []):
+                signals[signal]["pipeline"] += amount
+                signals[signal]["deals"] += 1
+                signals[signal]["influenced"] += 1
+        self.model_attribution = models
+        self.signal_attribution = signals
 
     def record_opportunity(self, opp_id: str, account: str, amount: float,
                            stage: str = "open", source: str = "inbound",
                            scores: dict = None, signals: list[str] = None) -> dict:
-        """Record a pipeline opportunity with attribution data."""
+        """Record a pipeline opportunity with attribution data.
+
+        Recording an id that is already known replaces the earlier entry.
+        """
+        earlier = self.opportunities.get(opp_id)
+        now = datetime.now().isoformat()
         self.opportunities[opp_id] = {
             "id": opp_id,
             "account": account,
-            "amount": amount,
+            "amount": _amount(amount),
             "stage": stage,
             "source": source,
             "scores_at_creation": scores or {},
             "signals_at_creation": signals or [],
-            "created_at": datetime.now().isoformat(),
-            "updated_at": datetime.now().isoformat(),
+            "created_at": earlier["created_at"] if earlier else now,
+            "updated_at": now,
         }
-
-        # Attribute to scoring models
-        if scores:
-            for model, score_val in scores.items():
-                self.model_attribution[model]["pipeline"] += amount
-                self.model_attribution[model]["deals"] += 1
-
-        # Attribute to signals
-        if signals:
-            for signal in signals:
-                self.signal_attribution[signal]["pipeline"] += amount
-                self.signal_attribution[signal]["deals"] += 1
-                self.signal_attribution[signal]["influenced"] += 1
-
+        self._rebuild()
         return self.opportunities[opp_id]
 
     def record_touchpoint(self, opp_id: str, touchpoint_type: str,
-                          source: str, details: str = "") -> dict:
-        """Record a touchpoint on an opportunity."""
+                          source: str, details: str = "", timestamp: str = None) -> dict:
+        """Record a touchpoint on an opportunity.
+
+        ``timestamp`` is when the touch happened (ISO format). It defaults to
+        now. The "time_decay" attribution model reads it.
+        """
         tp = {
             "type": touchpoint_type,
             "source": source,
             "details": details,
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": text(timestamp) if _parse_time(timestamp) else datetime.now().isoformat(),
         }
         self.touchpoints[opp_id].append(tp)
         return tp
@@ -73,14 +120,9 @@ class PipelineAttributor:
         opp["updated_at"] = datetime.now().isoformat()
 
         if amount is not None:
-            opp["amount"] = amount
+            opp["amount"] = _amount(amount)
 
-        # Track won deals
-        if new_stage == "won":
-            for model in opp.get("scores_at_creation", {}):
-                self.model_attribution[model]["won"] += 1
-                self.model_attribution[model]["revenue"] += opp["amount"]
-
+        self._rebuild()
         return {"opp_id": opp_id, "old_stage": old_stage, "new_stage": new_stage}
 
     def get_model_attribution(self) -> dict:
@@ -112,11 +154,12 @@ class PipelineAttributor:
         by_source = defaultdict(lambda: {"pipeline": 0.0, "deals": 0, "won": 0, "revenue": 0.0})
         for opp in self.opportunities.values():
             src = opp.get("source", "unknown")
-            by_source[src]["pipeline"] += opp["amount"]
+            amount = _amount(opp.get("amount"))
+            by_source[src]["pipeline"] += amount
             by_source[src]["deals"] += 1
             if opp["stage"] == "won":
                 by_source[src]["won"] += 1
-                by_source[src]["revenue"] += opp["amount"]
+                by_source[src]["revenue"] += amount
 
         return {
             src: {
@@ -129,8 +172,15 @@ class PipelineAttributor:
             for src, d in by_source.items()
         }
 
-    def get_multi_touch_attribution(self, opp_id: str, model: str = "linear") -> dict:
-        """Calculate multi-touch attribution for an opportunity."""
+    def get_multi_touch_attribution(self, opp_id: str, model: str = "linear",
+                                    half_life_days: float = DEFAULT_HALF_LIFE_DAYS) -> dict:
+        """Calculate multi-touch attribution for an opportunity.
+
+        Models: linear, first_touch, last_touch, u_shaped and time_decay.
+        "time_decay" weights each touch by its age against the latest touch:
+        a touch ``half_life_days`` older gets half the weight. Touches recorded
+        at the same moment share the credit equally.
+        """
         if opp_id not in self.opportunities:
             return {"error": "Opportunity not found"}
 
@@ -140,8 +190,9 @@ class PipelineAttributor:
         if not touches:
             return {"opp_id": opp_id, "attribution": {}, "model": model}
 
-        amount = opp["amount"]
+        amount = _amount(opp["amount"])
         attribution = {}
+        known_models = ("linear", "first_touch", "last_touch", "time_decay", "u_shaped")
 
         if model == "linear":
             # Equal credit to all touchpoints
@@ -157,12 +208,24 @@ class PipelineAttributor:
             attribution[touches[-1]["source"]] = amount
 
         elif model == "time_decay":
-            # More recent touches get more credit
-            total_weight = sum(i + 1 for i in range(len(touches)))
-            for i, tp in enumerate(touches):
-                weight = (i + 1) / total_weight
+            # More recent touches get more credit, by their real timestamps
+            times = [_parse_time(tp.get("timestamp")) for tp in touches]
+            known = [t for t in times if t is not None]
+            latest = max(known) if known else None
+            try:
+                half_life = float(half_life_days)
+            except (TypeError, ValueError):
+                half_life = DEFAULT_HALF_LIFE_DAYS
+            if half_life <= 0:
+                half_life = DEFAULT_HALF_LIFE_DAYS
+            weights = []
+            for stamp in times:
+                age_days = (latest - stamp).total_seconds() / 86400 if stamp is not None and latest else 0.0
+                weights.append(0.5 ** (age_days / half_life))
+            total_weight = sum(weights)
+            for tp, weight in zip(touches, weights):
                 src = tp["source"]
-                attribution[src] = attribution.get(src, 0) + amount * weight
+                attribution[src] = attribution.get(src, 0) + amount * weight / total_weight
 
         elif model == "u_shaped":
             # First and last get 40% each, rest share 20%
@@ -178,19 +241,22 @@ class PipelineAttributor:
                 for tp in touches[1:-1]:
                     attribution[tp["source"]] = attribution.get(tp["source"], 0) + middle_credit
 
-        return {
+        result = {
             "opp_id": opp_id,
             "amount": amount,
             "model": model,
             "touchpoints": len(touches),
             "attribution": {k: round(v, 2) for k, v in attribution.items()},
         }
+        if model not in known_models:
+            result["error"] = f"Unknown attribution model '{model}'. Options: {', '.join(known_models)}."
+        return result
 
     def get_dashboard(self) -> dict:
         """Get pipeline attribution dashboard."""
-        total_pipeline = sum(o["amount"] for o in self.opportunities.values())
+        total_pipeline = sum(_amount(o["amount"]) for o in self.opportunities.values())
         won_pipeline = sum(
-            o["amount"] for o in self.opportunities.values() if o["stage"] == "won"
+            _amount(o["amount"]) for o in self.opportunities.values() if o["stage"] == "won"
         )
         return {
             "total_opportunities": len(self.opportunities),

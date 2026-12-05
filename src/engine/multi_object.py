@@ -1,4 +1,4 @@
-"""Multi-object data quality — clean across contacts + companies + deals together."""
+"""Multi-object data quality: clean across contacts, companies and deals together."""
 
 from __future__ import annotations
 
@@ -6,9 +6,26 @@ from datetime import datetime
 
 import pandas as pd
 
+from engine.columns import (
+    company_columns, country_columns, is_derived, is_filled, primary_email_column, text,
+    title_column, website_columns,
+)
+
+
+def _key(value) -> str:
+    """A cell as lower-case text for matching. A missing cell gives "", never "nan"."""
+    return text(value).lower()
+
+
+def _set_text(df: pd.DataFrame, position: int, column, value) -> None:
+    """Write one text cell by row position. A numeric (all-empty) column is widened first."""
+    if not (pd.api.types.is_object_dtype(df[column].dtype) or pd.api.types.is_string_dtype(df[column].dtype)):
+        df[column] = df[column].astype(object)
+    df.iat[position, df.columns.get_loc(column)] = value
+
 
 class MultiObjectCleaner:
-    """Cross-object data quality — ensure consistency across related datasets."""
+    """Cross-object data quality: keeps related datasets consistent with each other."""
 
     def __init__(self):
         self.cleaning_log: list[dict] = []
@@ -16,7 +33,10 @@ class MultiObjectCleaner:
     def cross_object_consistency(
         self, contacts_df: pd.DataFrame, companies_df: pd.DataFrame
     ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-        """Ensure contacts and companies data is consistent."""
+        """Ensure contacts and companies data is consistent.
+
+        Rows are matched on real values only. Two empty cells are never a match.
+        """
         contacts_df = contacts_df.copy()
         companies_df = companies_df.copy()
         fixes = []
@@ -25,23 +45,21 @@ class MultiObjectCleaner:
         contact_company_col = self._find_col(contacts_df, "company")
         company_name_col = self._find_col(companies_df, "company") or self._find_col(companies_df, "name")
 
+        canonical_names = {}
         if contact_company_col and company_name_col:
             # Build canonical company name map from companies DataFrame
-            canonical_names = {}
-            for _, row in companies_df.iterrows():
-                name = str(row.get(company_name_col, "")).strip()
-                if name:
-                    canonical_names[name.lower()] = name
+            for name in companies_df[company_name_col].tolist():
+                if is_filled(name):
+                    canonical_names.setdefault(_key(name), text(name))
 
             # Standardize contact company names to match canonical
             fixed_companies = 0
-            for idx, row in contacts_df.iterrows():
-                contact_company = str(row.get(contact_company_col, "")).strip()
-                if contact_company and contact_company.lower() in canonical_names:
-                    canonical = canonical_names[contact_company.lower()]
-                    if contact_company != canonical:
-                        contacts_df.at[idx, contact_company_col] = canonical
-                        fixed_companies += 1
+            for position, raw in enumerate(contacts_df[contact_company_col].tolist()):
+                contact_company = text(raw)
+                canonical = canonical_names.get(contact_company.lower()) if contact_company else None
+                if canonical and contact_company != canonical:
+                    _set_text(contacts_df, position, contact_company_col, canonical)
+                    fixed_companies += 1
 
             if fixed_companies:
                 fixes.append(f"Standardized {fixed_companies} company names in contacts")
@@ -54,22 +72,23 @@ class MultiObjectCleaner:
 
         if (contact_country_col and company_country_col and
                 contact_domain_col and company_domain_col):
-            # Build domain -> country map from companies
+            # Build domain -> country map from companies (rows with no domain are left out)
             domain_country = {}
-            for _, row in companies_df.iterrows():
-                domain = str(row.get(company_domain_col, "")).lower().strip()
-                country = row.get(company_country_col)
-                if domain and pd.notna(country):
-                    domain_country[domain] = country
+            for domain, country in zip(companies_df[company_domain_col].tolist(),
+                                       companies_df[company_country_col].tolist()):
+                if is_filled(domain) and is_filled(country):
+                    domain_country.setdefault(_key(domain), country)
 
             # Fill missing countries in contacts
             filled = 0
-            for idx, row in contacts_df.iterrows():
-                if pd.isna(row.get(contact_country_col)) or str(row.get(contact_country_col)).strip() == "":
-                    domain = str(row.get(contact_domain_col, "")).lower().strip()
-                    if domain in domain_country:
-                        contacts_df.at[idx, contact_country_col] = domain_country[domain]
-                        filled += 1
+            countries = contacts_df[contact_country_col].tolist()
+            domains = contacts_df[contact_domain_col].tolist()
+            for position, (country, domain) in enumerate(zip(countries, domains)):
+                if is_filled(country) or not is_filled(domain):
+                    continue
+                if _key(domain) in domain_country:
+                    _set_text(contacts_df, position, contact_country_col, domain_country[_key(domain)])
+                    filled += 1
 
             if filled:
                 fixes.append(f"Filled {filled} contact country values from company data")
@@ -77,13 +96,8 @@ class MultiObjectCleaner:
         # 3. Detect orphaned contacts (company not in companies table)
         orphaned = 0
         if contact_company_col and company_name_col:
-            company_names_set = set(
-                str(row.get(company_name_col, "")).lower().strip()
-                for _, row in companies_df.iterrows()
-            )
-            for _, row in contacts_df.iterrows():
-                contact_company = str(row.get(contact_company_col, "")).lower().strip()
-                if contact_company and contact_company not in company_names_set:
+            for raw in contacts_df[contact_company_col].tolist():
+                if is_filled(raw) and _key(raw) not in canonical_names:
                     orphaned += 1
 
         report = {
@@ -107,8 +121,8 @@ class MultiObjectCleaner:
         if not col_a or not col_b:
             return {"error": f"Could not find '{match_field}' column in one or both datasets"}
 
-        values_a = set(df_a[col_a].dropna().astype(str).str.lower().str.strip())
-        values_b = set(df_b[col_b].dropna().astype(str).str.lower().str.strip())
+        values_a = {_key(v) for v in df_a[col_a].tolist() if is_filled(v)}
+        values_b = {_key(v) for v in df_b[col_b].tolist() if is_filled(v)}
 
         overlap = values_a & values_b
 
@@ -119,7 +133,7 @@ class MultiObjectCleaner:
             "overlapping_records": len(overlap),
             "overlap_rate_a": round(len(overlap) / len(values_a), 3) if values_a else 0,
             "overlap_rate_b": round(len(overlap) / len(values_b), 3) if values_b else 0,
-            "sample_overlaps": list(overlap)[:10],
+            "sample_overlaps": sorted(overlap)[:10],
         }
 
     def validate_references(self, df: pd.DataFrame, reference_df: pd.DataFrame,
@@ -131,12 +145,11 @@ class MultiObjectCleaner:
         if not col or not ref_col:
             return {"error": "Column not found"}
 
-        valid_values = set(reference_df[ref_col].dropna().astype(str).str.lower().str.strip())
-        df_values = df[col].dropna().astype(str).str.lower().str.strip()
+        valid_values = {_key(v) for v in reference_df[ref_col].tolist() if is_filled(v)}
+        df_values = [_key(v) for v in df[col].tolist() if is_filled(v)]
 
-        invalid_mask = ~df_values.isin(valid_values)
-        invalid_count = int(invalid_mask.sum())
-        invalid_samples = df_values[invalid_mask].head(10).tolist()
+        invalid = [v for v in df_values if v not in valid_values]
+        invalid_count = len(invalid)
 
         return {
             "field_checked": col,
@@ -145,14 +158,41 @@ class MultiObjectCleaner:
             "valid_references": len(df) - invalid_count,
             "invalid_references": invalid_count,
             "integrity_rate": round(1 - invalid_count / len(df), 3) if len(df) > 0 else 1,
-            "invalid_samples": invalid_samples,
+            "invalid_samples": invalid[:10],
         }
 
     def get_cleaning_log(self) -> list[dict]:
         return self.cleaning_log
 
     def _find_col(self, df: pd.DataFrame, keyword: str) -> str | None:
+        """The source column for a field. Engine-made columns ("email_category") are never picked."""
+        keyword = str(keyword).lower()
+        by_name = {str(c).lower(): c for c in df.columns}
+        if keyword in by_name:
+            return by_name[keyword]
+
+        if keyword == "email":
+            found = primary_email_column(df, prefer_normalized=False)
+            if found:
+                return found
+        elif keyword == "company":
+            found = company_columns(df)
+            if found:
+                return found[0]
+        elif keyword == "country":
+            found = country_columns(df)
+            if found:
+                return found[0]
+        elif keyword == "domain":
+            found = website_columns(df)
+            if found:
+                return found[0]
+        elif keyword == "title":
+            found = title_column(df)
+            if found:
+                return found
+
         for col in df.columns:
-            if keyword in col.lower():
+            if keyword in str(col).lower() and not is_derived(col):
                 return col
         return None

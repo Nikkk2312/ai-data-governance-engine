@@ -1,12 +1,17 @@
-"""Gender detection from first name — using statistical name frequency data."""
+"""Gender guess from a first name, using a short built-in name list.
+
+This is a lookup in three small hand-written sets of first names. It is not a
+statistical model and it holds no name frequency data. A name outside the sets
+comes back as "unknown". The result is a guess from a name, not a fact about a
+person, and it is wrong for many names that are used for more than one gender.
+"""
 
 from __future__ import annotations
 
 import pandas as pd
 
 
-# Common first names with gender associations (top names by frequency)
-# This is a simplified approach — production would use a full name database
+# Common first names with a usual gender association. A short list, not a full name database.
 MALE_NAMES = {
     "james", "john", "robert", "michael", "david", "william", "richard", "joseph",
     "thomas", "charles", "christopher", "daniel", "matthew", "anthony", "mark",
@@ -53,54 +58,68 @@ NEUTRAL_NAMES = {
     "jamie", "jesse", "tracy", "chris", "lee", "terry", "kim",
 }
 
+# Fixed values, not measured accuracy: a list hit, a neutral name, a last-letter guess.
+LIST_CONFIDENCE = 0.85
+NEUTRAL_CONFIDENCE = 0.5
+SUFFIX_CONFIDENCE = 0.55
 
-def detect_gender(first_name: str | None) -> dict:
-    """Detect likely gender from first name.
+_FIRST_NAME_COLUMNS = ("first_name", "firstname", "given_name")
+_OUTPUT_COLUMNS = ("gender_detected", "gender_confidence")
 
-    Returns: {"gender": "male"|"female"|"unknown", "confidence": float}
+
+def _unknown() -> dict:
+    return {"gender": "unknown", "confidence": 0.0, "method": "none"}
+
+
+def detect_gender(first_name: str | None, guess_from_suffix: bool = False) -> dict:
+    """Guess a likely gender from a first name.
+
+    Returns: {"gender": "male"|"female"|"neutral"|"unknown", "confidence": float, "method": str}
+
+    Only names in the built-in lists get an answer ("method": "name_list").
+    With ``guess_from_suffix=True`` a name outside the lists is guessed from
+    its ending ("method": "suffix_guess"). That guess is off by default: names
+    such as Mustafa, Luca and Akira end in "a" and are usually male.
     """
-    if not first_name or not isinstance(first_name, str):
-        return {"gender": "unknown", "confidence": 0.0}
+    if not isinstance(first_name, str) or not first_name.strip():
+        return _unknown()
 
-    name = first_name.strip().lower().split()[0] if first_name.strip() else ""
-
-    if not name:
-        return {"gender": "unknown", "confidence": 0.0}
+    name = first_name.strip().lower().split()[0]
 
     if name in NEUTRAL_NAMES:
-        return {"gender": "neutral", "confidence": 0.5}
+        return {"gender": "neutral", "confidence": NEUTRAL_CONFIDENCE, "method": "name_list"}
 
     if name in MALE_NAMES:
-        return {"gender": "male", "confidence": 0.85}
+        return {"gender": "male", "confidence": LIST_CONFIDENCE, "method": "name_list"}
 
     if name in FEMALE_NAMES:
-        return {"gender": "female", "confidence": 0.85}
+        return {"gender": "female", "confidence": LIST_CONFIDENCE, "method": "name_list"}
 
-    # Heuristic: names ending in 'a' are more likely female in many cultures
-    if name.endswith("a") and not name.endswith("sha") and len(name) > 3:
-        return {"gender": "female", "confidence": 0.6}
+    if guess_from_suffix:
+        if name.endswith("a") and not name.endswith("sha") and len(name) > 3:
+            return {"gender": "female", "confidence": SUFFIX_CONFIDENCE, "method": "suffix_guess"}
+        if name.endswith(("son", "ton", "den", "don")):
+            return {"gender": "male", "confidence": SUFFIX_CONFIDENCE, "method": "suffix_guess"}
 
-    # Names ending in common male suffixes
-    if name.endswith(("son", "ton", "den", "don")):
-        return {"gender": "male", "confidence": 0.6}
-
-    return {"gender": "unknown", "confidence": 0.0}
+    return _unknown()
 
 
 def add_gender_column(df: pd.DataFrame) -> pd.DataFrame:
-    """Add gender detection column based on first name."""
+    """Add a gender guess column based on the first-name column, when there is one."""
     df = df.copy()
     first_col = None
     for col in df.columns:
-        if col.lower() in ("first_name", "firstname", "given_name"):
+        if col in _OUTPUT_COLUMNS or isinstance(df[col], pd.DataFrame):
+            continue
+        if str(col).strip().lower().replace(" ", "_") in _FIRST_NAME_COLUMNS:
             first_col = col
             break
 
-    if not first_col:
+    if first_col is None:
         return df
 
-    genders = df[first_col].apply(detect_gender)
-    df["gender_detected"] = genders.apply(lambda x: x["gender"])
-    df["gender_confidence"] = genders.apply(lambda x: x["confidence"])
+    guesses = [detect_gender(value) for value in df[first_col].tolist()]
+    df["gender_detected"] = pd.Series([g["gender"] for g in guesses], index=df.index, dtype=object)
+    df["gender_confidence"] = pd.Series([g["confidence"] for g in guesses], index=df.index, dtype=float)
 
     return df

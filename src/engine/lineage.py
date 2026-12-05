@@ -1,4 +1,9 @@
-"""Data lineage tracking — trace the origin and transformation history of every field."""
+"""Data lineage log: the origin and transformation history a caller reports for a field.
+
+The tracker stores what it is told through its ``record_*`` methods. It does
+not watch the pipeline by itself, so a field has lineage only when the code
+that changed it reported the change here.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +11,7 @@ from datetime import datetime
 
 
 class LineageTracker:
-    """Tracks data lineage — how each field got its value.
+    """Keeps the reported lineage of each field: how it got its value.
 
     Records:
     - Source (which file/API/provider)

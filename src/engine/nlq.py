@@ -1,7 +1,7 @@
-"""Natural Language Query (NLQ) — ask questions about your data in plain English.
+"""Natural Language Query (NLQ): ask questions about your data in plain English.
 
-Translates natural language queries into DataFrame operations using pattern matching
-and rule-based parsing. No external LLM required for basic queries.
+Translates plain English questions into DataFrame operations using regular
+expressions and fixed rules. No language model is involved.
 """
 
 from __future__ import annotations
@@ -11,26 +11,37 @@ import re
 
 import pandas as pd
 
+from engine.columns import text
+
 
 def _df_to_records(df: pd.DataFrame) -> list[dict]:
     """Safely convert DataFrame to list of dicts (handles NaN/Inf)."""
     return json.loads(df.to_json(orient="records", default_handler=str))
 
 
-# Query patterns -> operations
+def _lower_text(series: pd.Series) -> pd.Series:
+    """Cells as lower-case text. Missing cells become "", never the word "nan"."""
+    return series.map(text).astype(object).str.lower()
+
+
+_ROW_WORDS = r"(?:records?|rows?|contacts?|leads?)"
+
+# Query patterns -> operations. The first match wins, so the specific patterns
+# sit above the general ones.
 QUERY_PATTERNS = [
     # Count queries
-    (r"how many (records?|rows?|contacts?|leads?)", "count_all"),
-    (r"how many .* (where|with|have|has|are) (.*)", "count_filtered"),
+    (rf"how many {_ROW_WORDS}(?: are there| do (?:we|i) have| in total| total)?$", "count_all"),
+    (rf"count (?:all )?(?:the )?{_ROW_WORDS}$", "count_all"),
+    (r"how many .*? (where|with|have|has|are|that) (.*)", "count_filtered"),
     (r"count (.*)", "count_filtered"),
 
     # Find/show queries
-    (r"(find|show|get|list) (all )?(records?|rows?|contacts?|leads?) (where|with|that) (.*)", "filter"),
-    (r"(find|show|get|list) (.*?) (records?|rows?|contacts?|leads?)", "filter"),
-    (r"(find|show|get|list) (duplicates?|dups?)", "find_duplicates"),
-    (r"(find|show|get|list) (stale|old|outdated)", "find_stale"),
-    (r"(find|show|get|list) (invalid|bad) emails?", "find_invalid_emails"),
-    (r"(find|show|get|list) (missing|empty|null|blank) (.*)", "find_missing"),
+    (r"(find|show|get|list) (?:all )?(?:the )?(duplicates?|dups?)\b", "find_duplicates"),
+    (r"(find|show|get|list) (?:all )?(?:the )?(stale|old|outdated)\b", "find_stale"),
+    (r"(find|show|get|list) (?:all )?(?:the )?(invalid|bad) emails?\b", "find_invalid_emails"),
+    (r"(find|show|get|list) (?:all )?(?:the )?(missing|empty|null|blank) (.*)", "find_missing"),
+    (rf"(find|show|get|list) (all )?({_ROW_WORDS}) (where|with|that) (.*)", "filter"),
+    (rf"(find|show|get|list) (?:all )?(.*?) {_ROW_WORDS}$", "filter_adjective"),
 
     # Top/bottom queries
     (r"top (\d+) (.*)", "top_n"),
@@ -53,7 +64,7 @@ QUERY_PATTERNS = [
 
 def parse_query(query: str, df: pd.DataFrame) -> dict:
     """Parse a natural language query and return an execution plan."""
-    query = query.strip().lower()
+    query = re.sub(r"\s+", " ", str(query or "")).strip().lower().rstrip("?!. ")
 
     for pattern, query_type in QUERY_PATTERNS:
         match = re.match(pattern, query)
@@ -88,6 +99,9 @@ def _build_plan(query_type: str, match: re.Match, query: str, df: pd.DataFrame) 
     elif query_type == "filter":
         condition = match.group(match.lastindex)
         return {"type": "filter", "condition": condition}
+    elif query_type == "filter_adjective":
+        # "show invalid email records": the words between the verb and "records" are the filter
+        return {"type": "filter", "condition": match.group(2)}
     elif query_type == "find_duplicates":
         return {"type": "find_duplicates"}
     elif query_type == "find_stale":
@@ -99,11 +113,11 @@ def _build_plan(query_type: str, match: re.Match, query: str, df: pd.DataFrame) 
         return {"type": "find_missing", "field": field}
     elif query_type == "top_n":
         n = int(match.group(1))
-        context = match.group(2)
+        context = re.sub(r"^(?:records? |rows? |contacts? |leads? )?(?:by |sorted by |ranked by )", "", match.group(2))
         return {"type": "top_n", "n": n, "context": context}
     elif query_type == "bottom_n":
         n = int(match.group(1))
-        context = match.group(2)
+        context = re.sub(r"^(?:records? |rows? |contacts? |leads? )?(?:by |sorted by |ranked by )", "", match.group(2))
         return {"type": "bottom_n", "n": n, "context": context}
     elif query_type == "distribution":
         field = match.group(3)
@@ -128,16 +142,19 @@ def _build_plan(query_type: str, match: re.Match, query: str, df: pd.DataFrame) 
 
 def _resolve_field(field_hint: str, df: pd.DataFrame) -> str | None:
     """Fuzzy-match a field name from a natural language hint."""
-    field_hint = field_hint.strip().lower()
+    field_hint = str(field_hint).strip().lower()
+    if not field_hint:
+        return None
 
-    # Direct match
+    # Direct match ("job title" also finds "job_title")
+    spaced = field_hint.replace(" ", "_")
     for col in df.columns:
-        if col.lower() == field_hint:
+        if str(col).lower() in (field_hint, spaced):
             return col
 
     # Partial match
     for col in df.columns:
-        if field_hint in col.lower() or col.lower() in field_hint:
+        if field_hint in str(col).lower() or str(col).lower() in field_hint:
             return col
 
     # Common aliases
@@ -166,24 +183,8 @@ def _parse_condition(condition: str, df: pd.DataFrame) -> pd.Series | None:
     """Parse a natural language condition into a boolean mask."""
     condition = condition.strip().lower()
 
-    # "field = value" or "field is value"
-    eq_match = re.match(r"(.+?)\s*(=|is|equals?|==)\s*(.+)", condition)
-    if eq_match:
-        field = _resolve_field(eq_match.group(1), df)
-        value = eq_match.group(3).strip().strip("'\"")
-        if field:
-            return df[field].astype(str).str.lower() == value.lower()
-
-    # "field contains value"
-    contains_match = re.match(r"(.+?)\s*(contains?|includes?|has)\s*(.+)", condition)
-    if contains_match:
-        field = _resolve_field(contains_match.group(1), df)
-        value = contains_match.group(3).strip().strip("'\"")
-        if field:
-            return df[field].astype(str).str.lower().str.contains(value.lower(), na=False)
-
-    # "field > value" or "field < value"
-    cmp_match = re.match(r"(.+?)\s*(>|<|>=|<=)\s*(\d+\.?\d*)", condition)
+    # "field > value" or "field < value". Checked first: ">=" holds an "=" sign.
+    cmp_match = re.match(r"(.+?)\s*(>=|<=|>|<)\s*(-?\d+\.?\d*)$", condition)
     if cmp_match:
         field = _resolve_field(cmp_match.group(1), df)
         op = cmp_match.group(2)
@@ -198,12 +199,38 @@ def _parse_condition(condition: str, df: pd.DataFrame) -> pd.Series | None:
             elif op == "<=":
                 return df[field] <= value
 
+    # "field contains value". The operator must be a word of its own, so the
+    # "is" inside "specialist" or the "has" inside "purchase" is never an operator.
+    contains_match = re.match(r"(.+?)\s+(?:contains?|includes?|has)\s+(.+)", condition)
+    if contains_match:
+        field = _resolve_field(contains_match.group(1), df)
+        value = contains_match.group(2).strip().strip("'\"")
+        if field:
+            return df[field].pipe(_lower_text).str.contains(value, na=False, regex=False)
+
+    # "field != value" or "field is not value"
+    ne_match = re.match(r"(.+?)(?:\s*!=\s*|\s+is\s+not\s+|\s+not\s+equals?\s+)(.+)", condition)
+    if ne_match:
+        field = _resolve_field(ne_match.group(1), df)
+        value = ne_match.group(2).strip().strip("'\"")
+        if field:
+            cells = df[field].pipe(_lower_text)
+            return (cells != value) & (cells != "")
+
+    # "field = value" or "field is value"
+    eq_match = re.match(r"(.+?)(?:\s*==?\s*|\s+is\s+|\s+equals?\s+)(.+)", condition)
+    if eq_match:
+        field = _resolve_field(eq_match.group(1), df)
+        value = eq_match.group(2).strip().strip("'\"")
+        if field:
+            return df[field].pipe(_lower_text) == value
+
     # "missing/null/empty field"
     missing_match = re.match(r"(missing|null|empty|blank|no)\s+(.+)", condition)
     if missing_match:
         field = _resolve_field(missing_match.group(2), df)
         if field:
-            return df[field].isna() | (df[field].astype(str).str.strip() == "")
+            return df[field].map(text) == ""
 
     # "invalid email" shorthand
     if "invalid" in condition and "email" in condition:
@@ -216,9 +243,11 @@ def _parse_condition(condition: str, df: pd.DataFrame) -> pd.Series | None:
             return df["is_stale"] == True
 
     # Try as a single field value filter
-    for col in df.columns:
-        if condition in df[col].astype(str).str.lower().values:
-            return df[col].astype(str).str.lower() == condition
+    if condition:
+        for col in df.columns:
+            cells = df[col].pipe(_lower_text)
+            if condition in cells.values:
+                return cells == condition
 
     return None
 
@@ -286,7 +315,7 @@ def _execute_plan(plan: dict, df: pd.DataFrame) -> dict:
     elif plan_type == "find_missing":
         field = _resolve_field(plan["field"], df)
         if field:
-            missing = df[df[field].isna() | (df[field].astype(str).str.strip() == "")]
+            missing = df[df[field].map(text) == ""]
             return {
                 "type": "table",
                 "answer": f"{len(missing)} records with missing {field}",
@@ -310,21 +339,27 @@ def _execute_plan(plan: dict, df: pd.DataFrame) -> dict:
     elif plan_type == "average":
         field = _resolve_field(plan["field"], df)
         if field and pd.api.types.is_numeric_dtype(df[field]):
-            avg = float(df[field].mean())
+            values = df[field].dropna()
+            if values.empty:
+                # The mean of nothing is NaN, which is not valid JSON
+                return {"type": "answer", "answer": f"No values in {field} to average", "value": None}
+            avg = float(values.mean())
             return {"type": "answer", "answer": f"Average {field}: {avg:.2f}", "value": avg}
         return {"type": "error", "message": f"Cannot compute average for '{plan['field']}'"}
 
     elif plan_type == "sum":
         field = _resolve_field(plan["field"], df)
         if field and pd.api.types.is_numeric_dtype(df[field]):
-            total = float(df[field].sum())
+            total = float(df[field].dropna().sum())
             return {"type": "answer", "answer": f"Sum of {field}: {total:.2f}", "value": total}
         return {"type": "error", "message": f"Cannot compute sum for '{plan['field']}'"}
 
     elif plan_type == "health_score":
         from engine.health import compute_health_score
         score = compute_health_score(df)
-        return {"type": "answer", "answer": f"Health Score: {score['score']}/100 (Grade: {score['grade']})", "value": score}
+        # compute_health_score names the headline number "overall"
+        overall = score.get("overall", score.get("score"))
+        return {"type": "answer", "answer": f"Health Score: {overall}/100 (Grade: {score.get('grade')})", "value": score}
 
     elif plan_type == "missing_columns":
         null_rates = df.isna().mean().sort_values(ascending=False)
@@ -353,7 +388,7 @@ def _execute_plan(plan: dict, df: pd.DataFrame) -> dict:
         # Try email lookup
         email_col = _resolve_field("email", df)
         if email_col:
-            matches = df[df[email_col].astype(str).str.lower().str.contains(entity, na=False)]
+            matches = df[df[email_col].pipe(_lower_text).str.contains(entity, na=False, regex=False)]
             if len(matches) > 0:
                 return {
                     "type": "table",
@@ -364,7 +399,7 @@ def _execute_plan(plan: dict, df: pd.DataFrame) -> dict:
         # Try name lookup
         name_col = _resolve_field("name", df)
         if name_col:
-            matches = df[df[name_col].astype(str).str.lower().str.contains(entity, na=False)]
+            matches = df[df[name_col].pipe(_lower_text).str.contains(entity, na=False, regex=False)]
             if len(matches) > 0:
                 return {
                     "type": "table",

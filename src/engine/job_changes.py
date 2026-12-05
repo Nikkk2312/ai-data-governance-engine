@@ -1,4 +1,4 @@
-"""Job change detection — monitor contacts for role/company changes."""
+"""Job change detection: compare contacts against an earlier snapshot of their roles."""
 
 from __future__ import annotations
 
@@ -6,6 +6,22 @@ from datetime import datetime
 
 import pandas as pd
 from rapidfuzz import fuzz
+
+from engine.columns import company_columns, email_columns, is_derived, seniority_key, text, title_column
+from engine.title_standardization import classify_title, has_keyword
+
+# Seniority ranks, lowest to highest
+_RANK = {"junior": 0, "mid": 1, "senior": 2, "manager": 3, "director": 4, "vp": 5, "c_level": 6}
+_SENIOR_WORDS = ["senior", "sr", "principal", "staff"]
+
+
+def _title_rank(title: str) -> float:
+    """Seniority of a title as a number. A "senior" or "lead" prefix adds half a step inside a level."""
+    level = seniority_key(classify_title(title)["seniority"]) or "mid"
+    rank = float(_RANK.get(level, 1))
+    if level not in ("senior",) and has_keyword(title, _SENIOR_WORDS):
+        rank += 0.5
+    return rank
 
 
 class JobChangeDetector:
@@ -24,19 +40,22 @@ class JobChangeDetector:
         if not email_col:
             return
 
-        for _, row in df.iterrows():
-            email = str(row.get(email_col, "")).lower().strip()
-            if not email or email == "nan":
+        for record in df.to_dict("records"):
+            email = text(record.get(email_col)).lower()
+            if not email:
                 continue
 
             self.historical[email] = {
-                "title": str(row.get(title_col, "")) if title_col else "",
-                "company": str(row.get(company_col, "")) if company_col else "",
+                "title": text(record.get(title_col)) if title_col else "",
+                "company": text(record.get(company_col)) if company_col else "",
                 "last_seen": datetime.now().isoformat(),
             }
 
     def detect_changes(self, df: pd.DataFrame) -> list[dict]:
-        """Compare new data against baseline to find job changes."""
+        """Compare new data against baseline to find job changes.
+
+        A title or company that is missing on either side is not a change.
+        """
         email_col = self._find_col(df, "email")
         title_col = self._find_col(df, "title")
         company_col = self._find_col(df, "company")
@@ -46,24 +65,24 @@ class JobChangeDetector:
 
         detected = []
 
-        for _, row in df.iterrows():
-            email = str(row.get(email_col, "")).lower().strip()
-            if not email or email == "nan" or email not in self.historical:
+        for record in df.to_dict("records"):
+            email = text(record.get(email_col)).lower()
+            if not email or email not in self.historical:
                 continue
 
             prev = self.historical[email]
-            curr_title = str(row.get(title_col, "")) if title_col else ""
-            curr_company = str(row.get(company_col, "")) if company_col else ""
+            curr_title = text(record.get(title_col)) if title_col else ""
+            curr_company = text(record.get(company_col)) if company_col else ""
 
             change = self._compare(email, prev, curr_title, curr_company)
             if change:
                 detected.append(change)
                 self.changes.append(change)
 
-                # Update baseline
+                # Update baseline. A value that is missing now keeps the last known one.
                 self.historical[email] = {
-                    "title": curr_title,
-                    "company": curr_company,
+                    "title": curr_title or prev.get("title", ""),
+                    "company": curr_company or prev.get("company", ""),
                     "last_seen": datetime.now().isoformat(),
                 }
 
@@ -72,8 +91,10 @@ class JobChangeDetector:
     def _compare(self, email: str, prev: dict, curr_title: str,
                  curr_company: str) -> dict | None:
         """Compare previous and current role for a contact."""
-        prev_title = prev.get("title", "")
-        prev_company = prev.get("company", "")
+        prev_title = text(prev.get("title", ""))
+        prev_company = text(prev.get("company", ""))
+        curr_title = text(curr_title)
+        curr_company = text(curr_company)
 
         title_changed = False
         company_changed = False
@@ -112,12 +133,9 @@ class JobChangeDetector:
         }
 
     def _classify_title_change(self, prev: str, curr: str) -> str:
-        """Classify a title change as promotion, lateral, or other."""
-        senior_keywords = ["chief", "ceo", "cto", "cfo", "vp", "president",
-                           "director", "head", "senior", "principal", "lead"]
-
-        prev_level = sum(1 for k in senior_keywords if k in prev.lower())
-        curr_level = sum(1 for k in senior_keywords if k in curr.lower())
+        """Classify a title change by seniority rank: promotion, role_change (a step down) or lateral_move."""
+        prev_level = _title_rank(prev)
+        curr_level = _title_rank(curr)
 
         if curr_level > prev_level:
             return "promotion"
@@ -141,8 +159,20 @@ class JobChangeDetector:
         }
 
     def _find_col(self, df: pd.DataFrame, keyword: str) -> str | None:
-        """Find a column containing a keyword."""
+        """Find the source column for "email", "title" or "company" (never a column this engine added)."""
+        if keyword == "email":
+            found = email_columns(df)
+            if found:
+                return found[0]
+        elif keyword == "title":
+            found = title_column(df)
+            if found is not None:
+                return found
+        elif keyword == "company":
+            found = company_columns(df)
+            if found:
+                return found[0]
         for col in df.columns:
-            if keyword in col.lower():
+            if keyword in str(col).lower() and not is_derived(col):
                 return col
         return None

@@ -1,10 +1,44 @@
-"""Custom scoring models — define criteria, weights, and scoring logic."""
+"""Custom scoring models: define criteria, weights, and scoring logic."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
 import pandas as pd
+
+from engine.columns import is_filled, text
+from engine.title_standardization import has_keyword
+
+
+# The model that last wrote each "<name>_score" column in this process. The
+# scoring audit uses it to rebuild the real breakdown of a stored score.
+_MODELS_BY_SCORE_COLUMN: dict[str, "ScoringModel"] = {}
+
+_FALSE_WORDS = {"none", "null", "nan", "false", "no", "n", "0"}
+
+
+def model_for_score_column(column: str) -> "ScoringModel | None":
+    """The scoring model that produced a score column, when it ran in this process."""
+    return _MODELS_BY_SCORE_COLUMN.get(str(column))
+
+
+def _key(value) -> str:
+    """A value as text for comparison: lower case, "5.0" reads as "5", missing reads as ""."""
+    if not is_filled(value):
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return text(value).lower()
+
+
+def _contains(haystack: str, needle, whole_word: bool) -> bool:
+    """Is ``needle`` in the text: as a whole word or phrase, or anywhere when ``whole_word`` is off."""
+    needle = text(needle).lower()
+    if not needle or not haystack:
+        return False
+    if whole_word:
+        return has_keyword(haystack, [needle])
+    return needle in haystack
 
 
 class ScoringModel:
@@ -30,6 +64,7 @@ class ScoringModel:
             {"tier": "D", "min_score": 0},
         ]
         self.created_at = datetime.now().isoformat()
+        self.last_breakdowns: list[list[dict]] = []
 
     def add_numeric_criterion(self, field: str, ranges: list[dict], weight: float = 1.0,
                              label: str = None):
@@ -75,10 +110,14 @@ class ScoringModel:
         return self
 
     def add_contains_criterion(self, field: str, keywords: dict[str, float], weight: float = 1.0,
-                              label: str = None):
+                              label: str = None, whole_word: bool = True):
         """Add a keyword-contains criterion.
 
         keywords: {"VP": 10, "Director": 8, "Manager": 5}
+
+        Keywords match as whole words or phrases, so "cto" is not found inside
+        "director". When several keywords match, the longest one counts. Pass
+        ``whole_word=False`` to match any part of the text instead.
         """
         self.criteria.append({
             "type": "contains",
@@ -86,14 +125,19 @@ class ScoringModel:
             "keywords": keywords,
             "weight": weight,
             "label": label or field,
+            "whole_word": whole_word,
         })
         return self
 
     def add_negative_criterion(self, field: str, condition: str, penalty: float,
-                              value=None, label: str = None):
+                              value=None, label: str = None, whole_word: bool = True):
         """Add a negative scoring criterion.
 
         condition: "equals", "contains", "is_null", "is_empty"
+
+        "is_null" and "is_empty" mean the same: the field is missing, NaN or
+        blank. "equals" and "contains" need a value and never fire on a missing
+        field. "contains" matches whole words unless ``whole_word=False``.
         """
         self.criteria.append({
             "type": "negative",
@@ -103,6 +147,7 @@ class ScoringModel:
             "penalty": penalty,
             "weight": 1.0,
             "label": label or f"penalty_{field}",
+            "whole_word": whole_word,
         })
         return self
 
@@ -119,15 +164,18 @@ class ScoringModel:
 
         for criterion in self.criteria:
             field = criterion["field"]
-            weight = criterion["weight"]
+            weight = criterion.get("weight", 1.0)
             value = record.get(field)
             points = 0
             reason = ""
 
+            filled = is_filled(value)
+            whole_word = criterion.get("whole_word", True)
+
             if criterion["type"] == "numeric_range":
-                max_criterion = max(r["points"] for r in criterion["ranges"]) * weight
+                max_criterion = max((r["points"] for r in criterion["ranges"]), default=0) * weight
                 max_possible += max_criterion
-                if value is not None:
+                if filled:
                     try:
                         num_val = float(value)
                         for r in criterion["ranges"]:
@@ -139,12 +187,12 @@ class ScoringModel:
                         pass
 
             elif criterion["type"] == "categorical":
-                max_criterion = max(criterion["values"].values()) * weight
+                max_criterion = max(criterion["values"].values(), default=0) * weight
                 max_possible += max_criterion
-                if value is not None:
-                    str_val = str(value).lower().strip()
+                if filled:
+                    str_val = _key(value)
                     for cat_val, cat_points in criterion["values"].items():
-                        if str_val == cat_val.lower():
+                        if str_val == _key(cat_val):
                             points = cat_points * weight
                             reason = f"{field}='{value}' matched"
                             break
@@ -152,7 +200,8 @@ class ScoringModel:
             elif criterion["type"] == "boolean":
                 max_criterion = criterion["true_points"] * weight
                 max_possible += max_criterion
-                is_truthy = bool(value) and str(value).strip() not in ("", "none", "null", "nan")
+                # Present means filled and not a "no" value (False, 0, "false", "none")
+                is_truthy = filled and value is not False and _key(value) not in _FALSE_WORDS
                 if is_truthy:
                     points = criterion["true_points"] * weight
                     reason = f"{field} is present"
@@ -161,12 +210,14 @@ class ScoringModel:
                     reason = f"{field} is missing"
 
             elif criterion["type"] == "contains":
-                max_criterion = max(criterion["keywords"].values()) * weight
+                max_criterion = max(criterion["keywords"].values(), default=0) * weight
                 max_possible += max_criterion
-                if value is not None:
-                    str_val = str(value).lower()
-                    for kw, kw_points in criterion["keywords"].items():
-                        if kw.lower() in str_val:
+                if filled:
+                    str_val = text(value).lower()
+                    # The longest keyword wins, so "svp" is not read as "vp"
+                    # and "senior manager" is not read as "manager"
+                    for kw, kw_points in sorted(criterion["keywords"].items(), key=lambda item: -len(str(item[0]))):
+                        if _contains(str_val, kw, whole_word):
                             points = kw_points * weight
                             reason = f"{field} contains '{kw}'"
                             break
@@ -174,14 +225,16 @@ class ScoringModel:
             elif criterion["type"] == "negative":
                 condition = criterion["condition"]
                 penalty = criterion["penalty"]
+                wanted = criterion.get("value")
                 triggered = False
 
-                if condition == "is_null" and (value is None or str(value).strip() == ""):
-                    triggered = True
-                elif condition == "equals" and str(value).lower() == str(criterion.get("value", "")).lower():
-                    triggered = True
-                elif condition == "contains" and criterion.get("value") and str(criterion["value"]).lower() in str(value or "").lower():
-                    triggered = True
+                if condition in ("is_null", "is_empty"):
+                    triggered = not filled
+                elif condition == "equals":
+                    # Needs a value to compare with, and never fires on a missing field
+                    triggered = filled and is_filled(wanted) and _key(value) == _key(wanted)
+                elif condition == "contains":
+                    triggered = filled and is_filled(wanted) and _contains(text(value).lower(), wanted, whole_word)
 
                 if triggered:
                     points = -penalty
@@ -200,9 +253,9 @@ class ScoringModel:
         normalized_score = (total_points / max_possible * self.max_score) if max_possible > 0 else 0
         normalized_score = max(0, min(self.max_score, normalized_score))
 
-        # Determine tier
+        # Determine tier: the highest threshold the score meets, whatever order the tiers are stored in
         tier = "D"
-        for t in self.tiers:
+        for t in sorted(self.tiers, key=lambda t: t["min_score"], reverse=True):
             if normalized_score >= t["min_score"]:
                 tier = t["tier"]
                 break
@@ -216,20 +269,29 @@ class ScoringModel:
         }
 
     def score_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Score all records in a DataFrame."""
+        """Score all records in a DataFrame.
+
+        Adds ``<name>_score`` and ``<name>_tier``. The per-record breakdowns of
+        the last run are kept in ``last_breakdowns`` (one list per row, in row
+        order), and the model is remembered for its score column so that the
+        scoring audit can explain each score from the same criteria.
+        """
         df = df.copy()
         scores = []
         tiers = []
         breakdowns = []
 
-        for _, row in df.iterrows():
-            result = self.score_record(row.to_dict())
+        for record in df.to_dict("records"):
+            result = self.score_record(record)
             scores.append(result["score"])
             tiers.append(result["tier"])
             breakdowns.append(result["breakdown"])
 
-        df[f"{self.name}_score"] = scores
-        df[f"{self.name}_tier"] = tiers
+        df[f"{self.name}_score"] = pd.Series(scores, index=df.index, dtype=float)
+        df[f"{self.name}_tier"] = pd.Series(tiers, index=df.index, dtype=object)
+
+        self.last_breakdowns = breakdowns
+        _MODELS_BY_SCORE_COLUMN[f"{self.name}_score"] = self
 
         return df
 
@@ -249,13 +311,14 @@ class ScoringModel:
         """Deserialize model from dict."""
         model = cls(data["name"], data.get("description", ""), data.get("max_score", 100))
         model.criteria = data.get("criteria", [])
-        model.tiers = data.get("tiers", model.tiers)
+        if data.get("tiers"):
+            model.set_tiers(data["tiers"])  # sorted highest first, like set_tiers
         return model
 
 
 def create_gtm_scoring_model() -> ScoringModel:
     """Create a pre-built GTM (Go-To-Market) lead scoring model."""
-    model = ScoringModel("gtm_lead_score", "GTM Lead Scoring — fit + engagement signals")
+    model = ScoringModel("gtm_lead_score", "GTM lead scoring: company fit, seniority and contact data")
 
     # Company size
     model.add_numeric_criterion("employee_count", [

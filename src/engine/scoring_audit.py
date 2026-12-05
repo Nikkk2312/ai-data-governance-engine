@@ -1,11 +1,52 @@
-"""Scoring audit trail — explain why each record received its score."""
+"""Scoring audit trail: show what each record's score is made of.
+
+Where the terms of a score are known, the breakdown is the real one:
+
+- ``icp_score``: the per-dimension scores the ICP stage stored next to it.
+- ``composite``: the four quality dimensions and the stored reasons.
+- ``<model>_score``: the criteria of the scoring model that wrote the column,
+  applied to the record again.
+
+For any other score column the terms are not known. The breakdown is then a
+short list of general signals read from the record, and it says so.
+"""
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 
 import pandas as pd
+
+from engine.columns import as_percent, is_derived, is_filled, seniority_key, text, title_column, website_columns
+from engine.title_standardization import classify_title
+
+QUALITY_DIMENSIONS = ("completeness", "consistency", "connectedness", "currentness")
+_BUILT_IN_MODELS = ("gtm_lead_score", "data_quality_score")
+
+NO_BREAKDOWN_NOTE = (
+    "No stored breakdown for this score. These are general signals read from the record, "
+    "not the terms of the model that produced the score."
+)
+
+
+def _index_label(idx):
+    """An index label for a report: whole numbers stay numbers, anything else is kept as text."""
+    if isinstance(idx, bool):
+        return str(idx)
+    try:
+        if float(idx) == int(idx):
+            return int(idx)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return str(idx)
+
+
+def _number(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if number != number else number
 
 
 class ScoreExplanation:
@@ -43,58 +84,169 @@ class ScoringAuditTrail:
         """Record a scoring explanation."""
         explanation = ScoreExplanation(record_id, model_name, total_score, tier, breakdown)
         self.explanations.append(explanation)
+        self.model_versions[model_name] = self.model_versions.get(model_name, 0) + 1
 
     def explain_scores(self, df: pd.DataFrame, score_col: str = None,
-                       tier_col: str = None) -> list[dict]:
-        """Generate explanations for scored records in a DataFrame."""
+                       tier_col: str = None, model=None, limit: int = 20) -> list[dict]:
+        """Explain the scores of the first ``limit`` records.
+
+        ``model`` may be the ``ScoringModel`` that produced ``score_col``. When
+        it is left out, the model that last wrote that column in this process
+        is used, or one of the built-in models with a matching name.
+
+        Each explanation says in ``source`` where its factors come from:
+        "icp_dimensions", "quality_dimensions", "scoring_model:<name>" or
+        "record_signals" (general signals, with a note).
+        """
         if not score_col:
-            # Find score column
-            for col in df.columns:
-                if "score" in col.lower() and "icp" in col.lower():
-                    score_col = col
-                    break
-            if not score_col:
-                for col in df.columns:
-                    if col.endswith("_score"):
-                        score_col = col
-                        break
-
-        if not tier_col:
-            for col in df.columns:
-                if "tier" in col.lower():
-                    tier_col = col
-                    break
-
+            score_col = self._find_score_col(df)
         if not score_col or score_col not in df.columns:
             return []
 
-        explanations = []
-        for idx, row in df.head(20).iterrows():
-            score = row.get(score_col, 0)
-            tier = str(row.get(tier_col, "")) if tier_col and tier_col in df.columns else ""
+        if not tier_col:
+            tier_col = self._find_tier_col(df, score_col)
 
-            # Build breakdown from available data
-            breakdown = self._build_breakdown(row, df.columns)
+        model = model or self._model_for(score_col)
+        domain_cols = list(website_columns(df)) + [
+            c for c in df.columns if str(c).lower() in ("domain", "company_domain", "website_canonical")
+            and c not in website_columns(df)]
+        title_col = title_column(df)
+        dimension_cols = [c for c in df.columns
+                          if str(c).startswith("icp_") and c not in ("icp_score", "icp_tier")]
+
+        explanations = []
+        head = df.iloc[:max(int(limit), 0)]
+        for idx, row in zip(head.index, head.to_dict("records")):
+            raw_score = _number(row.get(score_col))
+            tier = text(row.get(tier_col)) if tier_col and tier_col in df.columns else ""
+            note = None
+
+            if model is not None:
+                breakdown, source, note = self._model_breakdown(model, row, raw_score)
+            elif str(score_col).lower() == "icp_score" and dimension_cols:
+                breakdown, source = self._dimension_breakdown(row, dimension_cols), "icp_dimensions"
+            elif str(score_col).lower() == "composite" and all(d in df.columns for d in QUALITY_DIMENSIONS):
+                breakdown, source = self._dimension_breakdown(row, list(QUALITY_DIMENSIONS)), "quality_dimensions"
+                if is_filled(row.get("score_reasons")):
+                    note = f"Held back by: {text(row.get('score_reasons'))}"
+            else:
+                breakdown, source = None, "record_signals"
+
+            if breakdown is None:
+                breakdown = self._build_breakdown(row, df.columns, domain_cols=domain_cols, title_col=title_col)
+                source = "record_signals"
+                note = note or NO_BREAKDOWN_NOTE
 
             explanation = {
-                "record_index": int(idx) if isinstance(idx, (int, float)) else str(idx),
-                "score": float(score) if pd.notna(score) else 0,
+                "record_index": _index_label(idx),
+                "score": raw_score,
+                "score_percent": None if raw_score is None else round(as_percent(raw_score), 1),
                 "tier": tier,
                 "factors": breakdown,
-                "top_positive": [b for b in breakdown if b.get("impact") == "positive"][:3],
-                "top_negative": [b for b in breakdown if b.get("impact") == "negative"][:3],
+                "top_positive": sorted((b for b in breakdown if b.get("impact") == "positive"),
+                                       key=lambda b: -(b.get("points") or 0))[:3],
+                "top_negative": sorted((b for b in breakdown if b.get("impact") == "negative"),
+                                       key=lambda b: (b.get("points") or 0))[:3],
+                "source": source,
+                "score_column": score_col,
             }
+            if note:
+                explanation["note"] = note
             explanations.append(explanation)
 
         return explanations
 
-    def _build_breakdown(self, row: pd.Series, columns) -> list[dict]:
-        """Build a score breakdown from a record's fields."""
-        factors = []
+    def _find_score_col(self, df: pd.DataFrame) -> str | None:
+        by_name = {str(c).lower(): c for c in df.columns}
+        if "icp_score" in by_name:
+            return by_name["icp_score"]
+        for col in df.columns:
+            if "score" in str(col).lower() and "icp" in str(col).lower() and not str(col).lower().startswith("icp_"):
+                return col
+        for col in df.columns:
+            if self._model_for(col) is not None:
+                return col
+        if "composite" in by_name:
+            return by_name["composite"]
+        for col in df.columns:
+            lower = str(col).lower()
+            if lower.endswith("_score") and not is_derived(col) and not lower.startswith("icp_"):
+                return col
+        return None
 
-        # Check completeness-related fields
-        total_fields = len(columns)
-        filled = sum(1 for col in columns if pd.notna(row.get(col)))
+    def _find_tier_col(self, df: pd.DataFrame, score_col: str) -> str | None:
+        """The tier that belongs to the score column, then any tier column."""
+        base = str(score_col)[:-len("_score")] if str(score_col).endswith("_score") else None
+        if base and f"{base}_tier" in df.columns:
+            return f"{base}_tier"
+        if str(score_col).lower() == "composite" and "tier" in df.columns:
+            return "tier"
+        for col in df.columns:
+            if "tier" in str(col).lower():
+                return col
+        return None
+
+    def _model_for(self, score_col):
+        """The scoring model behind a "<name>_score" column, when it can be known."""
+        from engine import scoring_models
+
+        model = scoring_models.model_for_score_column(score_col)
+        if model is not None:
+            return model
+        name = str(score_col)[:-len("_score")] if str(score_col).endswith("_score") else ""
+        if name == "gtm_lead_score":
+            return scoring_models.create_gtm_scoring_model()
+        if name == "data_quality_score":
+            return scoring_models.create_data_quality_scoring_model()
+        return None
+
+    def _model_breakdown(self, model, row: dict, stored_score: float | None):
+        """The model's own breakdown for a record, or nothing when it does not give the stored score."""
+        result = model.score_record(row)
+        if stored_score is None or abs(result["score"] - stored_score) > 0.11:
+            return None, "record_signals", (
+                f"The stored score does not match what the model '{model.name}' gives for this "
+                f"record now, so its breakdown is not shown. " + NO_BREAKDOWN_NOTE)
+        factors = []
+        for item in result["breakdown"]:
+            points = item.get("points", 0)
+            factors.append({
+                "factor": item.get("criterion"),
+                "field": item.get("field"),
+                "points": points,
+                "value": f"{points:+g} points",
+                "impact": "positive" if points > 0 else ("negative" if points < 0 else "neutral"),
+                "reason": item.get("reason") or "No points from this criterion",
+            })
+        return factors, f"scoring_model:{model.name}", None
+
+    def _dimension_breakdown(self, row: dict, dimension_cols: list) -> list[dict]:
+        """One factor per stored dimension score (each is a fraction from 0 to 1)."""
+        factors = []
+        for col in dimension_cols:
+            value = _number(row.get(col))
+            if value is None:
+                factors.append({"factor": str(col), "points": None, "value": "not scored",
+                                "impact": "neutral", "reason": f"{col} has no stored score"})
+                continue
+            factors.append({
+                "factor": str(col),
+                "points": value,
+                "value": f"{value:.0%}",
+                "impact": "positive" if value >= 0.6 else ("negative" if value < 0.4 else "neutral"),
+                "reason": f"{col} scored {value:.2f} out of 1",
+            })
+        return factors
+
+    def _build_breakdown(self, row, columns, domain_cols=None, title_col=None) -> list[dict]:
+        """General signals read from a record. Not the terms of any scoring model."""
+        factors = []
+        get = row.get
+
+        # Completeness of the fields that came with the data
+        source_cols = [c for c in columns if not is_derived(c)]
+        total_fields = len(source_cols)
+        filled = sum(1 for col in source_cols if is_filled(get(col)))
         fill_rate = filled / total_fields if total_fields > 0 else 0
 
         factors.append({
@@ -105,44 +257,49 @@ class ScoringAuditTrail:
         })
 
         # Email quality
-        email_cat = row.get("email_category", row.get("email_valid", None))
-        if email_cat is not None:
-            is_good = str(email_cat).lower() in ("valid", "true", "1")
+        email_cat = get("email_category") if is_filled(get("email_category")) else get("email_valid")
+        if is_filled(email_cat):
+            is_good = text(email_cat).lower() in ("valid", "true", "1")
             factors.append({
                 "factor": "email_quality",
-                "value": str(email_cat),
+                "value": text(email_cat),
                 "impact": "positive" if is_good else "negative",
-                "reason": "Email verified" if is_good else "Email not verified/invalid",
+                "reason": "Email check passed" if is_good else "Email not checked or not valid",
             })
 
         # Company/domain presence
-        has_domain = any(pd.notna(row.get(c)) for c in columns if "domain" in str(c).lower())
+        if domain_cols is None:
+            domain_cols = [c for c in columns if "domain" in str(c).lower() and not is_derived(c)]
+        has_domain = any(is_filled(get(c)) for c in domain_cols)
         factors.append({
             "factor": "domain_available",
             "value": str(has_domain),
             "impact": "positive" if has_domain else "negative",
-            "reason": "Domain found — enables enrichment" if has_domain else "No domain — limits enrichment",
+            "reason": "Company domain on record" if has_domain else "No company domain on record",
         })
 
-        # Seniority
-        title = str(row.get("title", row.get("job_title", ""))).lower()
-        if title and title != "nan":
-            is_senior = any(k in title for k in ["vp", "director", "chief", "head", "president", "cxo"])
+        # Seniority, read from the job title as whole words
+        if title_col is None:
+            title_col = next((c for c in ("title", "job_title") if c in columns), None)
+        title = text(get(title_col)) if title_col is not None else ""
+        if title:
+            level = seniority_key(classify_title(title)["seniority"])
+            is_senior = level in ("c_level", "vp", "director")
             factors.append({
                 "factor": "seniority",
                 "value": title[:50],
                 "impact": "positive" if is_senior else "neutral",
-                "reason": "Senior decision-maker" if is_senior else "Non-senior role",
+                "reason": f"Senior title ({level})" if is_senior else "No senior rank in the title",
             })
 
-        # ICP score if present
-        icp = row.get("icp_score")
-        if pd.notna(icp):
+        # ICP score if present (stored as a fraction, shown out of 100)
+        icp = as_percent(get("icp_score"))
+        if icp is not None:
             factors.append({
                 "factor": "icp_fit",
-                "value": str(round(float(icp), 1)),
-                "impact": "positive" if float(icp) > 60 else "negative",
-                "reason": f"ICP fit score: {float(icp):.0f}/100",
+                "value": str(round(icp, 1)),
+                "impact": "positive" if icp > 60 else "negative",
+                "reason": f"ICP fit score: {icp:.0f}/100",
             })
 
         return factors
@@ -172,5 +329,5 @@ class ScoringAuditTrail:
             "avg_difference": round(float(avg_diff), 2) if pd.notna(avg_diff) else 0,
             "model_a_avg": round(float(a.mean()), 1) if pd.notna(a.mean()) else 0,
             "model_b_avg": round(float(b.mean()), 1) if pd.notna(b.mean()) else 0,
-            "records_compared": int(a.notna().sum()),
+            "records_compared": int((a.notna() & b.notna()).sum()),
         }

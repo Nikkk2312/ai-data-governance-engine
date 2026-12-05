@@ -1,78 +1,57 @@
-"""Propensity-to-buy scoring — predict purchase likelihood from multiple signals."""
+"""Propensity scoring: rank records by how closely they resemble past wins.
+
+Uses the same correlation weights as ``engine.predictive_score``. The score is
+a 0-100 rank against the range seen when the model was fitted. It is not a
+calibrated probability of purchase.
+"""
 
 from __future__ import annotations
 
 from datetime import datetime
 
-import numpy as np
 import pandas as pd
+
+from engine.predictive_score import (
+    find_score_column,
+    fit_correlation_model,
+    raw_scores,
+    scale_scores,
+    score_stats,
+    tier_labels,
+)
 
 
 class PropensityModel:
-    """Predicts likelihood of conversion using weighted signal combination."""
+    """Ranks records by a weighted combination of the signals that went with past wins."""
 
     def __init__(self):
         self.signal_weights: dict[str, float] = {}
+        self.signal_ranges: dict[str, dict] = {}
+        self.score_range: tuple = (0.0, 0.0)
         self.fitted = False
         self.fit_stats: dict = {}
 
     def fit(self, df: pd.DataFrame, outcome_col: str = None) -> dict:
-        """Fit propensity model from historical data."""
-        # Find outcome column
-        if not outcome_col:
-            for col in df.columns:
-                if any(k in col.lower() for k in ["won", "converted", "closed", "purchased", "customer"]):
-                    outcome_col = col
-                    break
+        """Fit the signal weights from historical data.
 
-        if not outcome_col or outcome_col not in df.columns:
-            # Use ICP score or any score as proxy
-            score_col = self._find_score_col(df)
-            if score_col:
-                df = df.copy()
-                median = pd.to_numeric(df[score_col], errors="coerce").median()
-                df["_outcome"] = (pd.to_numeric(df[score_col], errors="coerce") > median).astype(int)
-                outcome_col = "_outcome"
-            else:
-                return {"error": "No outcome column found"}
+        ``outcome_col`` holds the outcome (1/0, true/false or won/lost). Without
+        it a column named for an outcome is looked for, and failing that an
+        existing score stands in ("above the median"), which is flagged in the
+        returned stats.
+        """
+        model = fit_correlation_model(df, outcome_col, min_numeric_corr=0.05, max_categories=15)
+        if "error" in model:
+            return {"error": model["error"]}
 
-        outcome = pd.to_numeric(df[outcome_col], errors="coerce").fillna(0)
-
-        # Compute signal weights via point-biserial correlation
-        weights = {}
-        numeric_cols = df.select_dtypes(include=["number"]).columns
-        numeric_cols = [c for c in numeric_cols if c != outcome_col and c != "_outcome"]
-
-        for col in numeric_cols:
-            values = pd.to_numeric(df[col], errors="coerce")
-            if values.std() > 0:
-                corr = values.corr(outcome)
-                if pd.notna(corr) and abs(corr) > 0.05:
-                    weights[col] = round(float(corr), 4)
-
-        # Categorical signals
-        cat_cols = df.select_dtypes(include=["object"]).columns
-        for col in cat_cols:
-            if df[col].nunique() < 15:
-                top_vals = df[col].value_counts().head(5).index
-                for val in top_vals:
-                    indicator = (df[col] == val).astype(float)
-                    corr = indicator.corr(outcome)
-                    if pd.notna(corr) and abs(corr) > 0.1:
-                        weights[f"{col}={val}"] = round(float(corr), 4)
-
-        # Normalize
-        if weights:
-            max_w = max(abs(v) for v in weights.values())
-            if max_w > 0:
-                weights = {k: round(v / max_w, 4) for k, v in weights.items()}
-
+        weights = model["weights"]
         self.signal_weights = weights
+        self.signal_ranges = model["ranges"]
+        self.score_range = model["score_range"]
         self.fitted = True
         self.fit_stats = {
             "fitted_at": datetime.now().isoformat(),
             "training_records": len(df),
-            "positive_rate": round(float(outcome.mean()), 3),
+            "positive_rate": round(float(model["target"].mean()), 3),
             "signals_used": len(weights),
             "top_positive_signals": sorted(
                 [(k, v) for k, v in weights.items() if v > 0], key=lambda x: -x[1]
@@ -80,11 +59,15 @@ class PropensityModel:
             "top_negative_signals": sorted(
                 [(k, v) for k, v in weights.items() if v < 0], key=lambda x: x[1]
             )[:5],
+            "target_column": model["target_column"],
+            "target_source": model["target_source"],
         }
+        if model["note"]:
+            self.fit_stats["note"] = model["note"]
         return self.fit_stats
 
     def predict(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Score records with propensity-to-buy probability."""
+        """Score records with a 0-100 propensity rank (not a probability)."""
         df = df.copy()
 
         if not self.fitted:
@@ -92,39 +75,16 @@ class PropensityModel:
             df["propensity_tier"] = "unknown"
             return df
 
-        scores = pd.Series(0.0, index=df.index)
-
-        for signal, weight in self.signal_weights.items():
-            if "=" in signal:
-                col, val = signal.split("=", 1)
-                if col in df.columns:
-                    scores += (df[col].astype(str) == val).astype(float) * weight
-            else:
-                if signal in df.columns:
-                    values = pd.to_numeric(df[signal], errors="coerce").fillna(0)
-                    if values.max() > values.min():
-                        norm = (values - values.min()) / (values.max() - values.min())
-                    else:
-                        norm = pd.Series(0.5, index=df.index)
-                    scores += norm * weight
-
-        # Normalize to 0-100
-        if scores.max() > scores.min():
-            scores = (scores - scores.min()) / (scores.max() - scores.min()) * 100
-        else:
-            scores = pd.Series(50.0, index=df.index)
-
-        df["propensity_score"] = scores.round(1)
+        raw = raw_scores(df, self.signal_weights, self.signal_ranges)
+        df["propensity_score"] = scale_scores(raw, self.score_range)
 
         # Assign tiers
-        df["propensity_tier"] = pd.cut(
-            df["propensity_score"],
-            bins=[-1, 20, 40, 60, 80, 101],
-            labels=["very_low", "low", "medium", "high", "very_high"]
+        df["propensity_tier"] = tier_labels(
+            df["propensity_score"], [-1, 20, 40, 60, 80, 101], ["very_low", "low", "medium", "high", "very_high"]
         )
 
-        # Add percentile rank
-        df["propensity_percentile"] = df["propensity_score"].rank(pct=True).round(3) * 100
+        # Add percentile rank within the records scored together
+        df["propensity_percentile"] = (df["propensity_score"].rank(pct=True) * 100).round(1)
 
         return df
 
@@ -137,36 +97,33 @@ class PropensityModel:
         }
 
     def _find_score_col(self, df: pd.DataFrame) -> str | None:
-        for col in df.columns:
-            if "icp_score" in col.lower():
-                return col
-        for col in df.columns:
-            if "score" in col.lower():
-                return col
-        return None
+        return find_score_column(df)
 
 
-def auto_propensity(df: pd.DataFrame, outcome_col: str = None) -> tuple[pd.DataFrame, dict]:
-    """One-shot: fit propensity model and score all records."""
-    model = PropensityModel()
+def auto_propensity(df: pd.DataFrame, outcome_col: str = None,
+                    model: PropensityModel = None) -> tuple[pd.DataFrame, dict]:
+    """One-shot: fit propensity model and score all records.
+
+    When no model can be fitted the records get the neutral score 50 with tier
+    "unknown" and the reason is returned under "error".
+    """
+    model = model or PropensityModel()
     fit_result = model.fit(df, outcome_col)
 
     if "error" in fit_result:
         df = df.copy()
         df["propensity_score"] = 50.0
-        df["propensity_tier"] = "medium"
+        df["propensity_tier"] = "unknown"
         return df, fit_result
 
     df = model.predict(df)
 
     summary = {
         "model_info": model.get_model_info(),
-        "score_stats": {
-            "mean": round(float(df["propensity_score"].mean()), 1),
-            "median": round(float(df["propensity_score"].median()), 1),
-            "std": round(float(df["propensity_score"].std()), 1),
-        },
+        "score_stats": score_stats(df["propensity_score"]),
         "tier_distribution": df["propensity_tier"].value_counts().to_dict() if "propensity_tier" in df.columns else {},
     }
+    if fit_result.get("note"):
+        summary["note"] = fit_result["note"]
 
     return df, summary

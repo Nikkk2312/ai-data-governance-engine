@@ -1,8 +1,10 @@
-"""Custom lookup tables — organizational standardization rules for field values."""
+"""Custom lookup tables: organizational standardization rules for field values."""
 
 from __future__ import annotations
 
 import pandas as pd
+
+from engine.columns import is_filled
 
 
 class LookupTable:
@@ -11,7 +13,7 @@ class LookupTable:
     def __init__(self, name: str, mappings: dict[str, str] = None,
                  case_sensitive: bool = False):
         self.name = name
-        self.mappings = mappings or {}
+        self.mappings = dict(mappings) if isinstance(mappings, dict) else {}
         self.case_sensitive = case_sensitive
 
     def add(self, key: str, value: str):
@@ -20,18 +22,26 @@ class LookupTable:
     def add_bulk(self, mappings: dict[str, str]):
         self.mappings.update(mappings)
 
+    def _key(self, value) -> str:
+        """A value as a lookup key: text without outer spaces, lower case unless the table is case sensitive."""
+        key = str(value).strip()
+        return key if self.case_sensitive else key.lower()
+
+    def _keyed(self) -> dict:
+        return {self._key(k): v for k, v in self.mappings.items()}
+
     def lookup(self, value: str) -> str | None:
-        if self.case_sensitive:
-            return self.mappings.get(value)
-        lower_map = {k.lower(): v for k, v in self.mappings.items()}
-        return lower_map.get(str(value).lower())
+        if not is_filled(value):
+            return None
+        return self._keyed().get(self._key(value))
 
     def apply_to_series(self, series: pd.Series) -> pd.Series:
-        """Apply lookup table to a pandas Series, returning standardized values."""
-        if self.case_sensitive:
-            return series.map(lambda x: self.mappings.get(str(x), x) if pd.notna(x) else x)
-        lower_map = {k.lower(): v for k, v in self.mappings.items()}
-        return series.map(lambda x: lower_map.get(str(x).lower(), x) if pd.notna(x) else x)
+        """Apply lookup table to a pandas Series, returning standardized values.
+
+        A value with no entry in the table is kept as it is. Missing values stay missing.
+        """
+        keyed = self._keyed()
+        return series.map(lambda x: keyed.get(self._key(x), x) if is_filled(x) else x)
 
     def to_dict(self) -> dict:
         return {
@@ -218,18 +228,20 @@ class LookupManager:
         df = df.copy()
         applied = []
 
-        # Country normalization
-        for col in df.columns:
-            if "country" in col.lower() and "standardized" not in col.lower():
-                df[col] = self.tables["country"].apply_to_series(df[col])
-                applied.append(f"country:{col}")
-                break
-
-        # Industry normalization
-        for col in df.columns:
-            if "industry" in col.lower() and "standardized" not in col.lower():
-                df[col] = self.tables["industry"].apply_to_series(df[col])
-                applied.append(f"industry:{col}")
+        # Country normalization, then industry normalization: the first matching column of each kind.
+        # Score columns (industry_confidence) hold numbers, not labels, and are left alone.
+        for kind in ("country", "industry"):
+            table = self.tables.get(kind)
+            if table is None:
+                continue
+            for col in df.columns:
+                name = str(col).lower()
+                if kind not in name or "standardized" in name or name.endswith(("_confidence", "_score")):
+                    continue
+                if isinstance(df[col], pd.DataFrame):
+                    continue
+                df[col] = table.apply_to_series(df[col])
+                applied.append(f"{kind}:{col}")
                 break
 
         return df, applied

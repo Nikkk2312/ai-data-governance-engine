@@ -1,4 +1,4 @@
-"""Mass ownership transfer — reassign records after merge/dedup/territory changes."""
+"""Mass ownership transfer: reassign records after merge, dedup or territory changes."""
 
 from __future__ import annotations
 
@@ -6,6 +6,16 @@ from datetime import datetime
 from collections import defaultdict
 
 import pandas as pd
+
+from engine.columns import is_filled, text
+
+
+def _key(value) -> str:
+    """A cell as lower-case text for comparing. 5 and 5.0 give the same key; empty gives ""."""
+    key = text(value).lower()
+    if key.endswith(".0") and key[:-2].lstrip("-").isdigit():
+        key = key[:-2]
+    return key
 
 
 class OwnershipManager:
@@ -38,6 +48,8 @@ class OwnershipManager:
     def bulk_transfer(self, from_owner: str, to_owner: str,
                       reason: str = "territory_change") -> dict:
         """Transfer all records from one owner to another."""
+        if from_owner == to_owner:
+            return {"transferred": 0, "from": from_owner, "to": to_owner}
         transferred = 0
         for record_id, owner in list(self.current_owners.items()):
             if owner == from_owner:
@@ -58,38 +70,54 @@ class OwnershipManager:
 
     def transfer_by_criteria(self, df: pd.DataFrame, criteria: dict,
                              to_owner: str, owner_col: str = "owner") -> tuple[pd.DataFrame, dict]:
-        """Transfer records matching criteria to a new owner."""
+        """Transfer records matching criteria to a new owner.
+
+        Every criterion must hold (text is compared without case). Empty
+        criteria, or a criterion on a column the data does not have, match no
+        record: nothing is transferred and the report carries an ``error``.
+        """
         df = df.copy()
-        mask = pd.Series([True] * len(df), index=df.index)
+        report = {"transferred": 0, "to_owner": to_owner, "criteria": criteria}
 
+        if not isinstance(criteria, dict) or not criteria:
+            report["error"] = "No criteria given. Nothing was transferred."
+            return df, report
+        missing = [str(field) for field in criteria if field not in df.columns]
+        if missing:
+            report["error"] = f"Criteria column(s) not found: {', '.join(missing)}. Nothing was transferred."
+            return df, report
+
+        mask = pd.Series(True, index=df.index)
         for field, value in criteria.items():
-            if field in df.columns:
-                mask &= df[field].astype(str).str.lower() == str(value).lower()
+            wanted = [_key(v) for v in value] if isinstance(value, (list, tuple, set)) else [_key(value)]
+            wanted = [w for w in wanted if w]
+            cells = df[field].map(_key)
+            # an empty cell never matches, and an empty criterion value matches nothing
+            mask &= cells.isin(wanted).to_numpy()
 
-        before_count = mask.sum()
-        if owner_col in df.columns:
-            df.loc[mask, owner_col] = to_owner
-        else:
-            df[owner_col] = ""
-            df.loc[mask, owner_col] = to_owner
+        matched = mask.to_numpy()
+        if owner_col not in df.columns:
+            df[owner_col] = pd.Series([""] * len(df), index=df.index, dtype=object)
+        elif matched.any() and not pd.api.types.is_string_dtype(df[owner_col].dtype):
+            df[owner_col] = df[owner_col].astype(object)
+        if matched.any():
+            df.loc[matched, owner_col] = to_owner
 
-        return df, {
-            "transferred": int(before_count),
-            "to_owner": to_owner,
-            "criteria": criteria,
-        }
+        report["transferred"] = int(matched.sum())
+        return df, report
 
     def round_robin_assign(self, df: pd.DataFrame, owners: list[str],
                            owner_col: str = "owner") -> tuple[pd.DataFrame, dict]:
         """Assign records to owners in round-robin fashion."""
         df = df.copy()
-        assignments = []
-        for i, idx in enumerate(df.index):
-            owner = owners[i % len(owners)]
-            assignments.append(owner)
-        df[owner_col] = assignments
+        owners = [o for o in (owners or []) if is_filled(o)] if not isinstance(owners, str) else [owners]
+        if not owners:
+            return df, {"assigned": 0, "distribution": {}, "error": "No owners given. Nothing was assigned."}
 
-        dist = pd.Series(assignments).value_counts().to_dict()
+        assignments = [owners[i % len(owners)] for i in range(len(df))]
+        df[owner_col] = pd.Series(assignments, index=df.index, dtype=object)
+
+        dist = pd.Series(assignments, dtype=object).value_counts().to_dict()
         return df, {"assigned": len(df), "distribution": dist}
 
     def get_owner_workload(self) -> dict:

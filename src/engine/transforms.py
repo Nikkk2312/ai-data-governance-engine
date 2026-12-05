@@ -1,11 +1,14 @@
-"""Field transformation engine — split, concat, format, derive fields."""
+"""Field transformation engine: split, concat, format, derive fields."""
 
 from __future__ import annotations
 
 import re
-from urllib.parse import urlparse
+from urllib.parse import unquote
 
 import pandas as pd
+
+from engine.columns import country_columns, is_derived, is_filled, text
+from engine.tld_country import country_code
 
 
 def split_full_name(df: pd.DataFrame, name_col: str = "full_name") -> pd.DataFrame:
@@ -15,35 +18,35 @@ def split_full_name(df: pd.DataFrame, name_col: str = "full_name") -> pd.DataFra
         return df
 
     def _split(name):
-        if not name or not isinstance(name, str):
+        parts = text(name).split() if isinstance(name, str) else []
+        if not parts:
             return None, None
-        parts = name.strip().split()
         if len(parts) == 1:
             return parts[0], None
-        elif len(parts) == 2:
-            return parts[0], parts[1]
-        else:
-            return parts[0], " ".join(parts[1:])
+        return parts[0], " ".join(parts[1:])
 
-    splits = df[name_col].apply(lambda x: pd.Series(_split(x), index=["first_name", "last_name"]))
+    splits = [_split(x) for x in df[name_col].tolist()]
     if "first_name" not in df.columns:
-        df["first_name"] = splits["first_name"]
+        df["first_name"] = pd.Series([s[0] for s in splits], index=df.index, dtype=object)
     if "last_name" not in df.columns:
-        df["last_name"] = splits["last_name"]
+        df["last_name"] = pd.Series([s[1] for s in splits], index=df.index, dtype=object)
 
     return df
 
 
 def concat_name(df: pd.DataFrame, first_col: str = "first_name", last_col: str = "last_name") -> pd.DataFrame:
-    """Concatenate first and last name into full_name."""
+    """Concatenate first and last name into full_name.
+
+    A missing part is left out ("Asha", not "Asha nan"). With both parts
+    missing the full name stays empty.
+    """
     df = df.copy()
     if first_col in df.columns and last_col in df.columns:
-        df["full_name"] = df.apply(
-            lambda r: f"{r[first_col]} {r[last_col]}".strip()
-            if pd.notna(r[first_col]) or pd.notna(r[last_col])
-            else None,
-            axis=1
-        )
+        names = [
+            " ".join(part for part in (text(first), text(last)) if part) or None
+            for first, last in zip(df[first_col].tolist(), df[last_col].tolist())
+        ]
+        df["full_name"] = pd.Series(names, index=df.index, dtype=object)
     return df
 
 
@@ -52,12 +55,13 @@ def normalize_linkedin_url(url: str | None) -> str | None:
     if not url or not isinstance(url, str):
         return None
 
-    url = url.strip().lower()
+    # Percent-escapes are decoded first, so "jos%C3%A9" keeps its whole slug
+    url = unquote(url.strip()).lower()
 
-    # Extract the profile slug
+    # Extract the profile slug: everything up to the next "/", "?" or "#"
     patterns = [
-        r"linkedin\.com/in/([a-z0-9\-]+)",
-        r"linkedin\.com/pub/([a-z0-9\-]+)",
+        r"linkedin\.com/in/([^/?#\s]+)",
+        r"linkedin\.com/pub/([^/?#\s]+)",
     ]
 
     for pattern in patterns:
@@ -67,7 +71,7 @@ def normalize_linkedin_url(url: str | None) -> str | None:
             return f"https://www.linkedin.com/in/{slug}"
 
     # Company pages
-    company_match = re.search(r"linkedin\.com/company/([a-z0-9\-]+)", url)
+    company_match = re.search(r"linkedin\.com/company/([^/?#\s]+)", url)
     if company_match:
         slug = company_match.group(1).rstrip("/")
         return f"https://www.linkedin.com/company/{slug}"
@@ -76,11 +80,16 @@ def normalize_linkedin_url(url: str | None) -> str | None:
 
 
 def normalize_linkedin_column(df: pd.DataFrame) -> pd.DataFrame:
-    """Normalize all LinkedIn URL columns in a DataFrame."""
+    """Normalize all LinkedIn URL columns in a DataFrame.
+
+    Writes ``<column>_normalized`` next to each source column. Columns this
+    function made on an earlier run are skipped, so it is safe to run twice.
+    """
     df = df.copy()
-    linkedin_cols = [c for c in df.columns if "linkedin" in c.lower()]
+    linkedin_cols = [c for c in df.columns if "linkedin" in str(c).lower() and not is_derived(c)]
     for col in linkedin_cols:
-        df[f"{col}_normalized"] = df[col].apply(normalize_linkedin_url)
+        df[f"{col}_normalized"] = pd.Series(
+            [normalize_linkedin_url(v) for v in df[col].tolist()], index=df.index, dtype=object)
     return df
 
 
@@ -105,17 +114,14 @@ def detect_email_pattern(df: pd.DataFrame, email_col: str = "email_normalized") 
         df["email_pattern"] = None
         return df
 
-    for idx, row in df.iterrows():
-        email = row.get(email_col)
-        first = row.get(first_col)
-        last = row.get(last_col)
-
-        if not email or not first or not last or "@" not in str(email):
+    for email, first, last in zip(df[email_col].tolist(), df[first_col].tolist(), df[last_col].tolist()):
+        # Missing or blank names cannot show a pattern (and have no first letter)
+        email = text(email).lower()
+        first = text(first).lower()
+        last = text(last).lower()
+        if not email or not first or not last or "@" not in email:
             continue
 
-        email = str(email).lower()
-        first = str(first).lower().strip()
-        last = str(last).lower().strip()
         local = email.split("@")[0]
         domain = email.split("@")[1]
 
@@ -154,18 +160,31 @@ def detect_email_pattern(df: pd.DataFrame, email_col: str = "email_normalized") 
             domain_patterns[domain] = dominant
 
     # Apply pattern to df
-    df["email_pattern"] = df[email_col].apply(
-        lambda e: domain_patterns.get(str(e).split("@")[1], None) if pd.notna(e) and "@" in str(e) else None
+    df["email_pattern"] = pd.Series(
+        [domain_patterns.get(text(e).lower().split("@")[1]) if "@" in text(e) else None
+         for e in df[email_col].tolist()],
+        index=df.index, dtype=object,
     )
 
     return df
 
 
 def detect_timezone_from_country(country: str | None) -> str | None:
-    """Estimate primary timezone from country name."""
+    """Estimate the main timezone of a country given as a name or an ISO code.
+
+    "Germany", "germany", "DE" and "DEU" all give "Europe/Berlin". For a
+    country with several timezones this is the one of its largest business hub.
+    """
     if not country or not isinstance(country, str):
         return None
 
+    direct = _COUNTRY_TIMEZONES.get(country.lower().strip())
+    if direct:
+        return direct
+    return _TIMEZONE_BY_CODE.get(country_code(country))
+
+
+def _build_timezone_tables() -> tuple[dict, dict]:
     COUNTRY_TIMEZONES = {
         "united states": "America/New_York",
         "canada": "America/Toronto",
@@ -211,20 +230,26 @@ def detect_timezone_from_country(country: str | None) -> str | None:
         "vietnam": "Asia/Ho_Chi_Minh",
     }
 
-    return COUNTRY_TIMEZONES.get(country.lower().strip())
+    by_code = {}
+    for name, zone in COUNTRY_TIMEZONES.items():
+        code = country_code(name)
+        if code:
+            by_code.setdefault(code, zone)
+    return COUNTRY_TIMEZONES, by_code
+
+
+# Timezone by country name (lower case) and by ISO two-letter code
+_COUNTRY_TIMEZONES, _TIMEZONE_BY_CODE = _build_timezone_tables()
 
 
 def add_timezone_column(df: pd.DataFrame) -> pd.DataFrame:
-    """Add timezone column based on country."""
+    """Add timezone column based on country (names and ISO codes both work)."""
     df = df.copy()
-    country_col = None
-    for col in df.columns:
-        if col.lower() in ("country", "country_name"):
-            country_col = col
-            break
+    found = country_columns(df)
 
-    if country_col:
-        df["timezone"] = df[country_col].apply(detect_timezone_from_country)
+    if found:
+        df["timezone"] = pd.Series(
+            [detect_timezone_from_country(v) for v in df[found[0]].tolist()], index=df.index, dtype=object)
 
     return df
 
@@ -265,14 +290,30 @@ def normalize_state_column(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _money(amount: float) -> str:
+    """A short money label: $400K, $1.5M, $10M, $2B."""
+    for size, unit in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")):
+        if amount >= size:
+            scaled = amount / size
+            label = f"{scaled:.1f}".rstrip("0").rstrip(".") if scaled < 10 else f"{scaled:.0f}"
+            return f"${label}{unit}"
+    return f"${amount:.0f}"
+
+
 def revenue_estimate_from_employees(employee_count: int | None, industry: str | None = None) -> dict:
-    """Estimate company revenue from employee count and industry."""
-    if not employee_count:
+    """Rough revenue guess: employee count times a fixed revenue-per-employee figure.
+
+    The per-employee figures below are round numbers chosen by hand, not
+    reported data, so treat the result as an order of magnitude only.
+    """
+    if not is_filled(employee_count):
         return {"estimated_revenue": None, "confidence": "none"}
 
     try:
-        count = int(employee_count)
-    except (ValueError, TypeError):
+        count = int(float(employee_count))
+    except (ValueError, TypeError, OverflowError):
+        return {"estimated_revenue": None, "confidence": "none"}
+    if count <= 0:
         return {"estimated_revenue": None, "confidence": "none"}
 
     # Industry-specific revenue-per-employee multipliers
@@ -293,8 +334,8 @@ def revenue_estimate_from_employees(employee_count: int | None, industry: str | 
     multiplier = 200000  # Default
     confidence = "low"
 
-    if industry:
-        industry_lower = industry.lower()
+    if is_filled(industry):
+        industry_lower = text(industry).lower()
         for key, mult in INDUSTRY_MULTIPLIERS.items():
             if key in industry_lower:
                 multiplier = mult
@@ -304,7 +345,8 @@ def revenue_estimate_from_employees(employee_count: int | None, industry: str | 
     revenue = count * multiplier
     return {
         "estimated_revenue": revenue,
-        "estimated_revenue_range": f"${revenue//1000000}M-${revenue*2//1000000}M",
+        "estimated_revenue_range": f"{_money(revenue)}-{_money(revenue * 2)}",
         "confidence": confidence,
         "method": "employee_count_multiplier",
+        "note": "Rough guess from employee count and a fixed per-employee figure. Not reported revenue.",
     }

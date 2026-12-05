@@ -1,11 +1,17 @@
-"""Tombstone/archive records — track merged/deleted records for audit compliance."""
+"""Tombstone/archive records: keep merged and deleted records for the audit trail.
+
+The archive lives in memory for the life of the process.
+"""
 
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime
 
 import pandas as pd
+
+from engine.columns import is_filled, text
 
 
 class TombstoneRecord:
@@ -13,7 +19,8 @@ class TombstoneRecord:
 
     def __init__(self, original_data: dict, reason: str, merged_into: str = None,
                  action: str = "merged"):
-        self.id = f"tomb_{hash(json.dumps(original_data, default=str)[:100]) % 100000:05d}"
+        # A random id: two records can never share one, whatever their content
+        self.id = f"tomb_{uuid.uuid4().hex[:12]}"
         self.original_data = original_data
         self.reason = reason
         self.merged_into = merged_into  # ID or email of surviving record
@@ -28,8 +35,8 @@ class TombstoneRecord:
             "reason": self.reason,
             "merged_into": self.merged_into,
             "created_at": self.created_at,
-            "original_fields": list(self.original_data.keys()),
-            "original_email": self.original_data.get("email", "unknown"),
+            "original_fields": [str(k) for k in self.original_data.keys()],
+            "original_email": text(self.original_data.get("email")) or "unknown",
         }
 
     def to_full_dict(self) -> dict:
@@ -60,15 +67,20 @@ class TombstoneManager:
 
     def archive_dataframe_rows(self, df: pd.DataFrame, indices: list,
                                reason: str, action: str = "merged") -> int:
-        """Archive multiple rows from a DataFrame."""
+        """Archive multiple rows from a DataFrame.
+
+        ``indices`` are index labels. Every row that carries a listed label is
+        archived (a label can sit on more than one row). Returns the number of
+        rows archived.
+        """
+        wanted = list(indices or [])
+        rows = df[df.index.isin(wanted)]
         count = 0
-        for idx in indices:
-            if idx in df.index:
-                record = df.loc[idx].to_dict()
-                # Clean NaN values
-                record = {k: (None if pd.isna(v) else v) for k, v in record.items()}
-                self.archive(record, reason, action=action)
-                count += 1
+        for record in rows.to_dict("records"):
+            # Missing values (None, NaN, NaT) are stored as None
+            record = {k: (v if is_filled(v) or isinstance(v, str) else None) for k, v in record.items()}
+            self.archive(record, reason, action=action)
+            count += 1
         return count
 
     def search(self, email: str = None, query: str = None) -> list[dict]:
@@ -77,7 +89,7 @@ class TombstoneManager:
 
         for tomb in self.records:
             if email:
-                tomb_email = str(tomb.original_data.get("email", "")).lower()
+                tomb_email = text(tomb.original_data.get("email")).lower()
                 if email.lower() in tomb_email:
                     results.append(tomb.to_dict())
             elif query:

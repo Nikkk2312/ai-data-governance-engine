@@ -1,10 +1,34 @@
-"""Buying signals engine — detect and score signals from data patterns."""
+"""Signals engine: flag records from patterns in the data that is already there.
+
+Every signal is a rule over the columns of the dataset (a threshold, a keyword,
+a recent date). Nothing is fetched from outside, so a signal can only be as
+good as the column it reads.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import re
+from datetime import timedelta
 
 import pandas as pd
+
+from engine.columns import as_percent, is_filled, parse_dates, text
+from engine.title_standardization import has_keyword
+
+# Score columns stored as a fraction from 0 to 1. Thresholds for them may be
+# given either way (0.7 or 70): both sides are read as 0 to 100.
+FRACTION_SCORE_FIELDS = {"icp_score"}
+
+_HAS_TIMEZONE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$")
+
+
+def _key(value) -> str:
+    """A value as text for comparison: lower case, "5.0" reads as "5", missing reads as ""."""
+    if not is_filled(value):
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return text(value).lower()
 
 
 class SignalDefinition:
@@ -26,7 +50,7 @@ class SignalDefinition:
 
 
 class SignalEngine:
-    """Detects buying signals from data patterns."""
+    """Detects signals from data patterns."""
 
     def __init__(self):
         self.signals: list[SignalDefinition] = []
@@ -38,13 +62,13 @@ class SignalEngine:
             SignalDefinition("hiring_signal", "pattern_match", {
                 "field": "title",
                 "patterns": ["head of", "vp", "director", "hiring"],
-                "description": "Company is hiring leadership roles",
+                "description": "Contact's own title holds a leadership or hiring keyword (not a feed of open roles)",
             }, weight=3.0),
             SignalDefinition("high_employee_growth", "field_threshold", {
                 "field": "employee_count",
                 "operator": "greater_than",
                 "value": 100,
-                "description": "Company has significant headcount",
+                "description": "Headcount above 100 (a size check, not growth over time)",
             }, weight=2.0),
             SignalDefinition("recent_activity", "recency", {
                 "field": "last_activity_date",
@@ -66,13 +90,18 @@ class SignalEngine:
                 "field": "icp_score",
                 "operator": "greater_than",
                 "value": 70,
-                "description": "High ICP fit score",
+                "description": "High ICP fit score (above 70 out of 100)",
             }, weight=3.0),
         ]
 
     def add_signal(self, name: str, signal_type: str, config: dict,
                    weight: float = 1.0) -> SignalDefinition:
-        signal = SignalDefinition(name, signal_type, config, weight)
+        """Add a signal. A signal with the same name is replaced, not added a second time."""
+        signal = SignalDefinition(name, signal_type, config or {}, weight)
+        for position, existing in enumerate(self.signals):
+            if existing.name == name:
+                self.signals[position] = signal
+                return signal
         self.signals.append(signal)
         return signal
 
@@ -83,7 +112,7 @@ class SignalEngine:
 
         for signal in self.signals:
             col_name = f"signal_{signal.name}"
-            df[col_name] = self._evaluate_signal(df, signal)
+            df[col_name] = self._evaluate_signal(df, signal).astype(int)
             signal_cols.append(col_name)
 
         # Compute composite signal score
@@ -106,75 +135,125 @@ class SignalEngine:
 
         return df
 
-    def _evaluate_signal(self, df: pd.DataFrame, signal: SignalDefinition) -> pd.Series:
-        """Evaluate a single signal against the DataFrame."""
-        config = signal.config
-        field = config.get("field", "")
+    def _field(self, df: pd.DataFrame, field):
+        """The column for a configured field: the exact name, then the same name in another case."""
+        if field in df.columns:
+            return field
+        wanted = str(field).lower()
+        for col in df.columns:
+            if str(col).lower() == wanted:
+                return col
+        return None
 
-        if field not in df.columns:
-            return pd.Series(0, index=df.index)
+    def _evaluate_signal(self, df: pd.DataFrame, signal: SignalDefinition, _seen: tuple = ()) -> pd.Series:
+        """Evaluate a single signal against the DataFrame. Returns 1 where it fires, else 0."""
+        config = signal.config or {}
+        zeros = pd.Series(0, index=df.index, dtype=int)
+
+        if signal.signal_type == "composite":
+            # Fires when any of the named signals fires. It reads no field of its own.
+            composite = zeros.copy()
+            for sub_name in config.get("signals", []):
+                sub = next((s for s in self.signals if s.name == sub_name), None)
+                if sub is not None and sub is not signal and sub.name not in _seen:
+                    composite = composite + self._evaluate_signal(df, sub, _seen + (signal.name,))
+            return (composite > 0).astype(int)
+
+        field = self._field(df, config.get("field", ""))
+        if field is None:
+            return zeros
 
         if signal.signal_type == "field_threshold":
             operator = config.get("operator", "greater_than")
             value = config.get("value", 0)
-            numeric = pd.to_numeric(df[field], errors="coerce")
 
+            if operator == "equals":
+                wanted = _key(value)
+                return df[field].map(lambda v: is_filled(v) and _key(v) == wanted).astype(int)
+
+            numeric = pd.to_numeric(df[field], errors="coerce")
+            try:
+                threshold = float(value)
+            except (TypeError, ValueError):
+                return zeros
+            if str(field).lower() in FRACTION_SCORE_FIELDS:
+                numeric = numeric.map(as_percent).astype(float)
+                threshold = as_percent(threshold)
+
+            # A missing value is NaN here, and NaN never passes a comparison
             if operator == "greater_than":
-                return (numeric > float(value)).astype(int)
+                return (numeric > threshold).astype(int)
             elif operator == "less_than":
-                return (numeric < float(value)).astype(int)
-            elif operator == "equals":
-                return (df[field].astype(str) == str(value)).astype(int)
+                return (numeric < threshold).astype(int)
+            elif operator in ("greater_or_equal", "at_least"):
+                return (numeric >= threshold).astype(int)
+            elif operator in ("less_or_equal", "at_most"):
+                return (numeric <= threshold).astype(int)
 
         elif signal.signal_type == "pattern_match":
-            patterns = config.get("patterns", [])
+            patterns = [text(p) for p in config.get("patterns", []) if is_filled(p)]
             if not patterns:
-                return pd.Series(0, index=df.index)
-            pattern_regex = "|".join(patterns)
-            return df[field].astype(str).str.contains(
-                pattern_regex, case=False, na=False
-            ).astype(int)
+                return zeros
+            values = df[field].map(text)
+            if config.get("regex"):
+                # Patterns are regular expressions only when the config says so
+                try:
+                    compiled = re.compile("|".join(patterns), re.IGNORECASE)
+                except re.error:
+                    return zeros
+                return values.map(lambda v: bool(v) and bool(compiled.search(v))).astype(int)
+            # Whole words or phrases, so "vp" is not found inside "mvp"
+            return values.map(lambda v: has_keyword(v, patterns)).astype(int)
 
         elif signal.signal_type == "recency":
-            max_days = config.get("max_days", 30)
-            dates = pd.to_datetime(df[field], errors="coerce")
-            cutoff = pd.Timestamp.now() - timedelta(days=max_days)
+            try:
+                max_days = float(config.get("max_days", 30))
+            except (TypeError, ValueError):
+                return zeros
+            dates = parse_dates(df[field])
+            cutoff = self._now_for(df[field]) - timedelta(days=max_days)
             return (dates >= cutoff).fillna(False).astype(int)
 
-        elif signal.signal_type == "composite":
-            sub_signals = config.get("signals", [])
-            composite = pd.Series(0, index=df.index)
-            for sub_name in sub_signals:
-                sub = next((s for s in self.signals if s.name == sub_name), None)
-                if sub:
-                    composite += self._evaluate_signal(df, sub)
-            return (composite > 0).astype(int)
+        return zeros
 
-        return pd.Series(0, index=df.index)
+    def _now_for(self, series: pd.Series) -> pd.Timestamp:
+        """Now, on the clock the column uses: UTC when its dates carry a timezone, else local time."""
+        aware = isinstance(series.dtype, pd.DatetimeTZDtype) or any(
+            isinstance(v, str) and _HAS_TIMEZONE.search(v.strip()) for v in series.dropna().head(200).tolist())
+        if aware:
+            return pd.Timestamp.now(tz="UTC").tz_localize(None)
+        return pd.Timestamp.now()
 
     def get_signal_summary(self, df: pd.DataFrame) -> dict:
         """Get summary of signal detection results."""
-        signal_cols = [c for c in df.columns if c.startswith("signal_") and c not in
+        signal_cols = [c for c in df.columns if str(c).startswith("signal_") and c not in
                        ("signal_score", "signal_strength", "signal_tier")]
 
+        rows = len(df)
         summary = {}
         for col in signal_cols:
-            name = col.replace("signal_", "")
+            name = col.replace("signal_", "", 1)
+            detected = pd.to_numeric(df[col], errors="coerce").fillna(0)
             summary[name] = {
-                "detected": int(df[col].sum()) if col in df.columns else 0,
-                "rate": round(float(df[col].mean()), 3) if col in df.columns else 0,
+                "detected": int(detected.sum()),
+                "rate": round(float(detected.mean()), 3) if rows else 0,
             }
 
         tier_dist = {}
         if "signal_tier" in df.columns:
             tier_dist = df["signal_tier"].value_counts().to_dict()
 
+        avg_score = 0
+        if "signal_score" in df.columns and rows:
+            mean = pd.to_numeric(df["signal_score"], errors="coerce").mean()
+            avg_score = round(float(mean), 1) if pd.notna(mean) else 0
+
         return {
-            "total_records": len(df),
+            "total_records": rows,
             "signals_evaluated": len(self.signals),
             "signal_breakdown": summary,
-            "tier_distribution": {str(k): v for k, v in tier_dist.items()},
-            "avg_signal_score": round(float(df["signal_score"].mean()), 1) if "signal_score" in df.columns else 0,
+            "tier_distribution": {str(k): int(v) for k, v in tier_dist.items()},
+            "avg_signal_score": avg_score,
         }
 
     def list_signals(self) -> list[dict]:

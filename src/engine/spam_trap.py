@@ -1,10 +1,19 @@
-"""Spam trap detection — identify pristine, recycled, and typo trap emails."""
+"""Spam trap risk heuristics for email lists.
+
+Flags typo domains, a short list of known trap domains, role mailboxes that
+should not receive bulk mail, and addresses that look machine-made. Real
+pristine and recycled traps are kept secret by the lists that run them, so no
+offline check can identify them. A "high" result here means "do not mail this
+address", not "this is a confirmed trap".
+"""
 
 from __future__ import annotations
 
 import re
 
 import pandas as pd
+
+from engine.columns import primary_email_column, text
 
 
 # Known spam trap patterns and indicators
@@ -34,55 +43,65 @@ TYPO_DOMAINS = {
     "aol.co": "aol.com", "aoll.com": "aol.com",
 }
 
-# Patterns indicating generated/trap emails
+# Patterns that mark an address as made for testing or trapping. These are high risk.
+# All-digit mailbox names and long letters-only names are NOT here: phone-number
+# and numeric-id addresses are ordinary mailboxes at several large providers, and
+# a full name easily runs past 20 letters.
 TRAP_PATTERNS = [
-    r"^[a-z]{20,}@",           # Very long random local parts
-    r"^\d{10,}@",              # All-numeric local parts
     r"^test\d+@",              # Test accounts
     r"^(spam|trap|honey|bait|seed)\d*@",  # Explicit trap names
-    r"^[a-z]\d{8,}@",         # Single letter + many digits
     r"^[a-f0-9]{32}@",        # MD5-like hash local parts
 ]
 
+# Patterns that deserve a look but are common in real mailboxes (student and staff ids)
+REVIEW_PATTERNS = [
+    r"^[a-z]\d{8,}@",         # Single letter + many digits
+]
+
+# Risk levels each filter setting removes
+_REMOVE_LEVELS = {
+    "high": {"high"},
+    "medium": {"high", "medium"},
+    "low": {"high", "medium", "low"},
+    "all": {"high", "medium", "low"},
+    "any": {"high", "medium", "low"},
+}
+
 
 def detect_spam_traps(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Detect potential spam trap emails in a DataFrame.
+    """Flag emails that carry spam trap risk signs.
 
     Adds columns: spam_trap_risk, spam_trap_type, spam_trap_note
     """
     df = df.copy()
 
-    # Find email column
-    email_col = None
-    for col in df.columns:
-        if "email" in col.lower():
-            email_col = col
-            break
+    # Find the email column (never an engine column such as email_category)
+    email_col = primary_email_column(df)
 
-    if not email_col:
+    if email_col is None:
         return df, {"error": "No email column found"}
 
     risks = []
     types = []
     notes = []
 
-    for _, row in df.iterrows():
-        email = str(row.get(email_col, "")).lower().strip()
-        risk, trap_type, note = _analyze_email(email)
+    for value in df[email_col].tolist():
+        risk, trap_type, note = _analyze_email(text(value).lower())
         risks.append(risk)
         types.append(trap_type)
         notes.append(note)
 
-    df["spam_trap_risk"] = risks
-    df["spam_trap_type"] = types
-    df["spam_trap_note"] = notes
+    df["spam_trap_risk"] = pd.Series(risks, index=df.index, dtype=object)
+    df["spam_trap_type"] = pd.Series(types, index=df.index, dtype=object)
+    df["spam_trap_note"] = pd.Series(notes, index=df.index, dtype=object)
 
     # Summary
-    risk_counts = pd.Series(risks).value_counts().to_dict()
-    type_counts = pd.Series(types).value_counts().to_dict()
+    risk_counts = {str(k): int(v) for k, v in pd.Series(risks, dtype=object).value_counts().items()}
+    type_counts = {str(k): int(v) for k, v in pd.Series(types, dtype=object).value_counts().items()}
 
     report = {
         "total_analyzed": len(df),
+        "email_column": email_col,
         "risk_distribution": risk_counts,
         "trap_types": {k: v for k, v in type_counts.items() if k != "none"},
         "high_risk_count": risk_counts.get("high", 0),
@@ -120,19 +139,27 @@ def _analyze_email(email: str) -> tuple[str, str, str]:
     # Check trap patterns
     for pattern in TRAP_PATTERNS:
         if re.match(pattern, email):
-            return "high", "pattern_trap", f"Matches trap pattern"
+            return "high", "pattern_trap", "Matches trap pattern"
 
     # Check medium-risk role addresses
     if local in ROLE_ADDRESSES_MEDIUM_RISK:
         return "medium", "role_address", f"Role-based address: {local}@"
 
+    for pattern in REVIEW_PATTERNS:
+        if re.match(pattern, email):
+            return "medium", "generated_pattern", "Letter plus a long number (possibly generated, often an id)"
+
     # Check for suspicious patterns
     if len(local) > 30:
         return "medium", "suspicious_length", "Unusually long local part"
 
+    # An all-digit mailbox name is a phone number or account number. Common, not a trap sign.
+    if local.isdigit():
+        return "none", "none", ""
+
     # Check for all consonants (no vowels = likely generated)
     vowels = set("aeiou")
-    if len(local) > 8 and not any(c in vowels for c in local if c.isalpha()):
+    if len(local) > 8 and any(c.isalpha() for c in local) and not any(c in vowels for c in local if c.isalpha()):
         return "medium", "no_vowels", "No vowels in local part (likely generated)"
 
     # Check for excessive numbers
@@ -140,7 +167,7 @@ def _analyze_email(email: str) -> tuple[str, str, str]:
     if digit_ratio > 0.7 and len(local) > 8:
         return "medium", "excessive_digits", "High digit ratio (possibly generated)"
 
-    # Check for dead domains (very old TLDs that are recycled)
+    # Check for low-cost TLDs with a long local part
     if domain.endswith((".info", ".biz", ".xyz")) and len(local) > 15:
         return "low", "suspicious_tld", "Suspicious TLD + long local part"
 
@@ -148,20 +175,27 @@ def _analyze_email(email: str) -> tuple[str, str, str]:
 
 
 def filter_spam_traps(df: pd.DataFrame, remove_risk: str = "high") -> tuple[pd.DataFrame, dict]:
-    """Remove identified spam traps from the dataset."""
-    if "spam_trap_risk" not in df.columns:
-        df, _ = detect_spam_traps(df)
+    """Remove flagged addresses from the dataset.
 
+    ``remove_risk``: "high" removes high risk rows, "medium" removes high and
+    medium, "low" (or "all") removes every flagged row. An unknown level, or
+    data without an email column, removes nothing and reports an error.
+    """
     before = len(df)
 
-    if remove_risk == "high":
-        mask = df["spam_trap_risk"] != "high"
-    elif remove_risk == "medium":
-        mask = ~df["spam_trap_risk"].isin(["high", "medium"])
-    else:
-        mask = df["spam_trap_risk"] == "none"
+    def unchanged(error: str) -> tuple[pd.DataFrame, dict]:
+        return df.copy(), {"before": before, "after": before, "removed": 0, "removal_rate": 0, "error": error}
 
-    df_filtered = df[mask].copy()
+    levels = _REMOVE_LEVELS.get(text(remove_risk).lower())
+    if levels is None:
+        return unchanged(f"Unknown risk level '{remove_risk}'. Options: high, medium, low, all.")
+
+    if "spam_trap_risk" not in df.columns:
+        df, report = detect_spam_traps(df)
+        if "error" in report:
+            return unchanged(report["error"])
+
+    df_filtered = df[~df["spam_trap_risk"].isin(levels)].copy()
 
     return df_filtered, {
         "before": before,
