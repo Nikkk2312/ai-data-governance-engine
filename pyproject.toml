@@ -5,18 +5,18 @@ build-backend = "hatchling.build"
 [project]
 name = "ai-data-governance-engine"
 version = "0.1.0"
-description = "AI-Ready Data & Enrichment Governance Engine — open-source, AI-native data quality pipeline for RevOps"
+description = "Open-source pipeline that cleans messy contact and lead lists: standardises fields, merges duplicates, checks emails and phones, and scores every record."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-authors = [{ name = "Niket" }]
+authors = [{ name = "Niket Jain" }]
 keywords = ["data-quality", "revops", "enrichment", "deduplication", "governance", "AI-ready"]
 
 dependencies = [
     "pandas>=2.1",
     "rapidfuzz>=3.5",
     "pyyaml>=6.0",
-    "typer[all]>=0.9",
+    "typer>=0.9",
     "rich>=13.0",
     "numpy>=1.26",
     "fastapi>=0.110",
@@ -24,10 +24,18 @@ dependencies = [
     "dnspython>=2.4",
     "httpx>=0.25",
     "beautifulsoup4>=4.12",
+    "python-multipart>=0.0.9",
+    "phonenumbers>=8.13",
+    "pycountry>=23.12",
+    "openpyxl>=3.1",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=7.4", "ruff>=0.1"]
+
+[project.urls]
+Homepage = "https://ai-data-governance-engine.onrender.com"
+Repository = "https://github.com/Nikkk2312/ai-data-governance-engine"
 
 [project.scripts]
 forge = "engine.cli:app"
@@ -41,3 +49,5 @@ line-length = 100
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Lets "pytest" find the package from a plain checkout, with or without "pip install -e ."
+pythonpath = ["src"]

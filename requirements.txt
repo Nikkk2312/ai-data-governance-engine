@@ -1,7 +1,7 @@
 pandas>=2.1
 rapidfuzz>=3.5
 pyyaml>=6.0
-typer[all]>=0.9
+typer>=0.9
 rich>=13.0
 numpy>=1.26
 fastapi>=0.110
@@ -10,3 +10,6 @@ dnspython>=2.4
 httpx>=0.25
 beautifulsoup4>=4.12
 python-multipart>=0.0.9
+phonenumbers>=8.13
+pycountry>=23.12
+openpyxl>=3.1
