@@ -8,6 +8,11 @@ build/
 .venv/
 venv/
 env/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+uv.lock
 
 # IDE
 .vscode/
@@ -15,21 +20,30 @@ env/
 *.swp
 *.swo
 
-# Environment
+# Environment (real values never go in the repository; see .env.example)
 .env
+.env.*
+!.env.example
 
 # OS
 .DS_Store
 Thumbs.db
 
-# Data (keep samples + dashboard, ignore real data)
+# Logs and local databases
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Output of "forge run" (cleaned list, dashboard, audit log, review queue)
+forge_output/
+
+# Data: keep the fictional sample and the demo dashboard, ignore everything else
 data/*.csv
 !data/sample_leads.csv
 data/*.xlsx
 data/*.json
 !data/sample_output.json
-
-# Keep dashboard as demo artifact
 !data/dashboard.html
 
 # Docker volumes
